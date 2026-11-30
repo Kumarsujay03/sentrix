@@ -45,7 +45,7 @@ v="$(cat "$here/VERSION")"
 # 2. the release downloads, built the way release.yml builds them
 bash "$here/tools/make-archives.sh" "$work" >/dev/null
 for f in sentrix guardpost; do
-    [ -f "$work/$f-$v.tar.gz" ] && [ -f "$work/$f-$v.tar.gz.sha256" ] || fail "release has no $f-$v.tar.gz"
+    if [ ! -f "$work/$f-$v.tar.gz" ] || [ ! -f "$work/$f-$v.tar.gz.sha256" ]; then fail "release has no $f-$v.tar.gz"; fi
 done
 ok "release downloads: sentrix-$v and guardpost-$v (for Guardpost installs)"
 
@@ -65,7 +65,7 @@ ok "guardpost $oldv's updater installed $v from the bridge archive"
 ok "command: sentrix $v"
 for d in .local/share/guardpost .config/guardpost .local/state/guardpost .cache/guardpost \
          .config/fish/conf.d/guardpost.fish; do
-    [ ! -e "$HOME/$d" ] || fail "~/$d is still there"
+    [ ! -e "$HOME/$d" ] || fail "$HOME/$d is still there"
 done
 ok "no Guardpost folders left"
 conf="$HOME/.config/sentrix/sentrix.conf"

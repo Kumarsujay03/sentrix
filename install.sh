@@ -164,8 +164,12 @@ cat > "$dbus/$appid.service" <<EOF
 Name=$appid
 Exec=$HOME/.local/bin/sentrix viewer --gapplication-service
 EOF
-command -v update-desktop-database >/dev/null && update-desktop-database -q "$apps" 2>/dev/null || true
-command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$xdata/icons/hicolor" 2>/dev/null || true
+if command -v update-desktop-database >/dev/null; then
+    update-desktop-database -q "$apps" 2>/dev/null || true
+fi
+if command -v gtk-update-icon-cache >/dev/null; then
+    gtk-update-icon-cache -q -t "$xdata/icons/hicolor" 2>/dev/null || true
+fi
 if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v gdbus >/dev/null; then
     # make the session bus read the new service file now, not at the next login
     gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \

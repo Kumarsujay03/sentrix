@@ -10,7 +10,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 [ "$(sentrix --version)" = "sentrix $(cat "$here/VERSION")" ] || fail "sentrix --version: $(sentrix --version)"
 ok "command, version $(cat "$here/VERSION")"
-[ -L "$data/app/current" ] && [ -f "$data/app/current/install.sh" ] || fail "no versioned install in $data/app"
+if [ ! -L "$data/app/current" ] || [ ! -f "$data/app/current/install.sh" ]; then fail "no versioned install in $data/app"; fi
 ok "versioned install: $(readlink "$data/app/current")"
 [ "$(git config --global --get init.templateDir)" = "$cfg/git-template" ] || fail "init.templateDir not set"
 [ -x "$cfg/git-template/hooks/post-checkout" ] || fail "post-checkout hook missing"
