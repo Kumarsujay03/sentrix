@@ -16,7 +16,7 @@ for name in sentrix guardpost; do
     git ls-files -co --exclude-standard | while IFS= read -r f; do
         [ -e "$f" ] && printf '%s\0' "$f"
     done | tar --null -T - --sort=name --transform "s,^,$name-$v/," -czf "$out/$name-$v.tar.gz"
-    tar -tzf "$out/$name-$v.tar.gz" | grep -qx "$name-$v/install.sh" || { echo "no install.sh in $name-$v.tar.gz"; exit 1; }
+    tar -tzf "$out/$name-$v.tar.gz" | grep -x "$name-$v/install.sh" >/dev/null || { echo "no install.sh in $name-$v.tar.gz"; exit 1; }
     (cd "$out" && sha256sum "$name-$v.tar.gz" > "$name-$v.tar.gz.sha256")
 done
 echo "$out: sentrix-$v.tar.gz guardpost-$v.tar.gz (+ .sha256)"

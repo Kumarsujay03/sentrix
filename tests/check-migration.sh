@@ -89,8 +89,8 @@ fi
 ok "shell wrappers switched"
 [ -f "$HOME/.local/share/sentrix/feeds/marker" ] || fail "threat feeds didn't move"
 ok "threat feeds moved"
-sentrix reports | grep -q "Sun 01 Nov 08:00" || fail "the old report isn't listed: $(sentrix reports)"
-sentrix report 1 --text | grep -q "someone logged in at night" || fail "the old report doesn't open"
+sentrix reports | grep "Sun 01 Nov 08:00" >/dev/null || fail "the old report isn't listed: $(sentrix reports)"
+sentrix report 1 --text | grep "someone logged in at night" >/dev/null || fail "the old report doesn't open"
 ok "old reports listed and readable"
 grep -q "DBusActivatable=true" "$HOME/.local/share/applications/io.github.kumarsujay03.Sentrix.desktop" ||
     fail "no report window .desktop file"
