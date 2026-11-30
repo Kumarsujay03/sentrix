@@ -21,7 +21,7 @@ case $ci in
     completed*) echo "CI failed for $sha: fix it first (gh run list --workflow ci.yml)"; exit 1 ;;
     *) echo "CI is still running for $sha; try again when it has passed"; exit 1 ;;
 esac
-git tag -a "v$version" -m "guardpost $version"
+git tag -a "v$version" -m "sentrix $version"
 git push origin "v$version"
 echo "Tag pushed. The release is published once the checks pass:"
 echo "  gh run watch \$(gh run list --workflow release.yml -L1 --json databaseId -q '.[0].databaseId')"

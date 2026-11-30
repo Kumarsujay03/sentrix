@@ -1,0 +1,20 @@
+[Unit]
+Description=Sentrix login check: boots, logins and changes since the last check
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+# runs the check, saves the report, sends the notification and exits;
+# a click on the notification starts the report window by D-Bus activation
+Type=oneshot
+ExecStart=%h/.local/bin/sentrix boot --notify --delay 20
+Nice=10
+IOSchedulingClass=idle
+# The check itself needs ~25 MB. Right after login the journal files aren't
+# cached yet and the page cache they fill is counted against this service;
+# above this line the kernel drops that cache instead of letting it pile up.
+MemoryHigh=40M
+TimeoutStartSec=3min
+
+[Install]
+WantedBy=graphical-session.target

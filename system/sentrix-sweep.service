@@ -1,0 +1,10 @@
+[Unit]
+Description=Sentrix sweep: refresh threat feeds, check installed software for malware and known bugs
+After=graphical-session.target network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/sentrix sweep --notify
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=3h

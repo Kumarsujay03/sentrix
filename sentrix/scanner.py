@@ -44,6 +44,26 @@ MAX_TEXT = 2_000_000
 MAX_FILES = 40_000
 
 
+class _NoStep:
+    """Stands in for a progress step when none should be shown."""
+    count = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return None
+
+    def advance(self, *a, **k):
+        pass
+
+    def update(self, *a, **k):
+        pass
+
+    def done(self, *a, **k):
+        pass
+
+
 @dataclass
 class Finding:
     severity: str
@@ -115,26 +135,42 @@ class Scan:
         self.findings.append(Finding(sev, what, why, rel, line, _snip(snippet)))
 
     # ---------------------------------------------------------------- walk
-    def run(self) -> "Scan":
-        for dirpath, dirnames, filenames in os.walk(self.root):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-            for fn in filenames:
-                if self.files >= MAX_FILES:
-                    self.truncated = True
-                    return self._finish()
-                p = Path(dirpath) / fn
+    def run(self, show: bool = True) -> "Scan":
+        from . import progress
+        # list the files first, so the bar can show how far along it is
+        paths = []
+        with (progress.Step("Listing files", quiet_done=True) if show else _NoStep()) as p:
+            for dirpath, dirnames, filenames in os.walk(self.root):
+                dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+                for fn in filenames:
+                    paths.append(Path(dirpath) / fn)
+                    if len(paths) % 500 == 0:
+                        p.update(detail=_rel(self.root, Path(dirpath)), total=None)
+                        p.count = len(paths)
+                    if len(paths) >= MAX_FILES:
+                        self.truncated = True
+                        break
+                if self.truncated:
+                    break
+        step = progress.Step("Reading files", total=len(paths)) if show else _NoStep()
+        with step as p:
+            for path in paths:
+                p.advance(detail=_rel(self.root, path))
                 try:
-                    st = p.lstat()
+                    st = path.lstat()
                 except OSError:
                     continue
                 if stat.S_ISLNK(st.st_mode):
-                    self._symlink(p)
+                    self._symlink(path)
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
                 self.files += 1
-                self._file(p, st)
-        self._manifests()
+                self._file(path, st)
+            p.update(label="Checking install scripts and package lists", detail="")
+            self._manifests()
+            n = len([f for f in self.findings if f.severity != LOW])
+            p.done(f"Read {self.files} files" + (f", {n} thing(s) to look at" if n else ", nothing suspicious"))
         return self._finish()
 
     def _finish(self) -> "Scan":
@@ -504,6 +540,9 @@ def clamav(root: Path, slow_ok: bool = False) -> list[Finding]:
     """Optional ClamAV signatures. clamscan spends ~15 s loading its database
     on every run, so quick checks (clone, install) only use the clamd service,
     which keeps it loaded; the weekly sweep may use clamscan."""
+    from . import config
+    if not config.get("use_clamav"):
+        return []
     exe = shutil.which("clamdscan") if _clamd_running() else None
     if not exe and slow_ok:
         exe = shutil.which("clamscan")
@@ -514,8 +553,11 @@ def clamav(root: Path, slow_ok: bool = False) -> list[Finding]:
         args += ["-r", "--exclude-dir=^" + re.escape(str(root / ".git"))]
     else:
         args += ["--fdpass", "-m"]
+    from . import progress
     try:
-        out = subprocess.run(args + [str(root)], capture_output=True, text=True, timeout=600).stdout
+        with progress.Step("ClamAV antivirus check", detail="loading 3.6 million signatures, then scanning") as p:
+            out = subprocess.run(args + [str(root)], capture_output=True, text=True, timeout=600).stdout
+            p.done("ClamAV antivirus check")
     except (OSError, subprocess.TimeoutExpired):
         return []
     res = []

@@ -1,5 +1,75 @@
 # Changelog
 
+## 2.0.0
+
+Guardpost is now **Sentrix**. This release also includes everything below
+that was planned for 1.1.0 (it was never published on its own).
+
+- New name everywhere: the `sentrix` command, `sentrix-*` timers and
+  services, `~/.config/sentrix/sentrix.conf`, `~/.local/state/sentrix`,
+  `~/.local/share/sentrix`, `SENTRIX_OFF=1`. The repository moved to
+  github.com/Kumarsujay03/sentrix; the old address redirects.
+- A Guardpost 1.x install moves over by itself on its next update: settings
+  (your values kept), reports, the login-check baseline, threat feeds, the git
+  clone hook and `init.templateDir`. The old timers, services, shell wrappers
+  and program are removed. Terminals that were open during the update keep
+  working through a small `guardpost` command that the next login removes.
+  `GUARDPOST_OFF=1` still works.
+- Every release now carries `guardpost-<version>.tar.gz` too, which is what
+  Guardpost 1.x's updater looks for (`tools/make-archives.sh` builds both).
+- The login check runs, saves its report, sends the notification and exits.
+  It used to wait up to 10 minutes for a click on the notification and peaked
+  near 300 MB right after login. It now reads the system log through the
+  journal's index (only auth, kernel, logind, sleep and facelock entries) one
+  line at a time: about 25 MB and 0.6 s of CPU, with the service's page cache
+  held under 40 MB. The weekly sweep doesn't wait for a click either.
+- Reports open in a window: click a notification (or its "Open report"
+  button) and GNOME starts a small GTK 4 window by D-Bus activation, so
+  nothing runs in the background waiting for the click. It shows each section
+  with red and amber marks, browses older reports, and quits when closed.
+  `sentrix report [number]` opens it from a terminal (`--text` prints).
+- Reports are saved as JSON in `~/.local/state/sentrix/reports/`, including
+  clone and install checks. A DANGER result after a clone also sends a
+  notification. `sentrix reports` lists every kind (`--clone`, `--install`).
+- The login report has its own sections for logins by method, face unlock by
+  someone else or with a photo, USB storage and sudo commands.
+
+## 1.1.0 (not released; included in 2.0.0)
+
+- Fixed: "Install anyway? [y/N]" and other questions were never shown in a
+  real terminal (Python can't open a terminal read-write, and the error was
+  taken as "no"), so a DANGER result always stopped the install without
+  asking. They now ask properly.
+- Settings move to `~/.config/guardpost/guardpost.conf`: every setting is
+  listed with its explanation, and the ones at their default are commented
+  out with `#`. An old `config.json` is moved over. Updates add new settings
+  to the file without touching yours. `guardpost config` shows what is in
+  effect and points out mistakes; `guardpost config --edit` opens it.
+- New settings: `boot_check`, `clone_check`, `install_check`,
+  `package_check`, `ask_on`, `after_install_seconds`, `sweep_every` (applied
+  to the timer at the next login), `sweep_folders`, `use_yara`, `use_clamav`,
+  `notify_all_clear`, `online_lookups`.
+- Live progress in the terminal: a spinner and bar with a count and the file
+  or package being read, and a one-line result when each step ends. It covers
+  scans, the dependency check, the sweep's numbered steps, the boot audit and
+  feed downloads. Notifications and timers stay quiet.
+- `guardpost reports`: every saved morning and sweep report, newest first, with
+  its result on one line; `guardpost reports 3` opens one (`--boot`, `--sweep`,
+  `--all`).
+- Fewer false alarms in the morning check: snap updates (new revision mounts and
+  the service files snapd rewrites), the DHCPv6 and mDNS ports on the local
+  network link, the random UDP ports browsers open, and the "Temp" folder
+  browsers use while updating extensions are no longer reported as changes.
+- `guardpost scan` in your home folder or `/` now asks first and suggests
+  `guardpost sweep`.
+- `guardpost fix`: lists every installed package with a known security bug,
+  what the bug is and the fixed version, grouped by project or environment,
+  then updates them after you say yes (`npm audit fix` per project, `pip
+  install -U` per venv). Each update goes through the install check, and a
+  re-check afterwards shows what's fixed and what still needs a major update.
+  `--list` only shows them; `--force` also does npm updates that need a new
+  major version (with a warning). What's left is listed once per project. The sweep's verdict names the critical ones and
+  points to `guardpost fix`.
 ## 1.0.0
 
 First public release.

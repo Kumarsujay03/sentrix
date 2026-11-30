@@ -28,11 +28,10 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import feeds, osv, ui
+from . import feeds, osv, progress, ui
 from .bootaudit import STATE
 from .scanner import LINE_RULES, HIGH, MEDIUM
 
-REPORTS = STATE / "sweep"
 HOME = Path.home()
 
 
@@ -49,6 +48,11 @@ class Sweep:
         self.warns: list[str] = []    # worth a look
         self.L: list[str] = []
         self.kev = feeds.kev()
+        self.step = None
+
+    def detail(self, text: str):
+        if self.step:
+            self.step.update(detail=text)
 
     def section(self, title: str):
         self.L.append("")
@@ -63,6 +67,7 @@ class Sweep:
         if not shutil.which("apt"):
             self.line(ui.dim("skipped: this check needs apt (Debian, Ubuntu, Mint, Pop!_OS)"))
             return
+        self.detail("asking apt which packages have updates")
         out = _run(["apt", "list", "--upgradable"], 60)
         sec = []
         for l in out.splitlines():
@@ -123,6 +128,7 @@ class Sweep:
     def language_packages(self):
         self.section("Installed pip / npm / cargo packages (OSV: malware and known bugs)")
         pk: dict[tuple, set] = {}
+        self.detail("finding your Python environments and node_modules folders")
         for site in self._pip_envs():
             for di in site.glob("*.dist-info"):
                 try:
@@ -165,9 +171,13 @@ class Sweep:
         self.line(f"{len(pk)} package versions: " + ", ".join(f"{n} {e}" for e, n in sorted(eco_count.items())))
         if not pk:
             return
+        self.detail(f"looking up {len(pk)} package versions on osv.dev")
         try:
             hits = osv.query(list(pk), details=True, detail_limit=400)
         except Exception as e:
+            if isinstance(e, RuntimeError):
+                self.line(ui.dim(f"skipped: {e}"))
+                return
             self.line(ui.yellow(f"couldn't reach OSV ({e.__class__.__name__}); try again online"))
             self.warns.append("The installed-package check couldn't reach OSV.")
             return
@@ -197,9 +207,40 @@ class Sweep:
                       ui.dim(f"  {', '.join(where[:2])}") + tag)
         if len(rows) > 20:
             self.line(ui.dim(f"  ... and {len(rows) - 20} more (full list in the saved report)"))
+        # saved for `sentrix fix`
+        found = []
+        for _, _, h, worst, fixed, hot, where in rows:
+            summary = next((h.details[i]["summary"] for i in h.ids if h.details.get(i, {}).get("summary")), "")
+            found.append({"ecosystem": h.ecosystem, "name": h.name, "version": h.version, "where": where,
+                          "severity": worst, "fixed": fixed, "ids": h.ids, "exploited": hot, "summary": summary})
+        try:
+            STATE.mkdir(parents=True, exist_ok=True)
+            (STATE / "vulns.json").write_text(json.dumps({"time": time.time(), "packages": found}, indent=1))
+        except OSError:
+            pass
         crit = [r for r in rows if r[0] == 0 or r[1] == 0]
-        if crit:
-            self.warns.append(f"{len(crit)} installed package(s) have critical or actively exploited bugs.")
+        for _, _, h, worst, fixed, hot, where in crit:
+            why = "actively exploited" if hot else worst
+            for w in where[:2]:
+                place = re.sub(r"/lib/python[^/]+/site-packages$", "", w)
+                self.warns.append(f"{h.name} {h.version} has a {why} bug{' (fixed in ' + fixed + ')' if fixed else ''}, "
+                                  f"in {place}")
+        if rows:
+            self.warns.append(f"{len(rows)} installed package(s) have known security bugs ({len(crit)} critical). "
+                              "See what each one is and fix them all with: sentrix fix")
+
+    @staticmethod
+    def _fix_hint(h, where: str, fixed: str) -> str:
+        if where == "npm global":
+            return f"npm install -g {h.name}@latest"
+        if where == "cargo install":
+            return f"cargo install {h.name}"
+        if "site-packages" in where:
+            env = re.sub(r"/lib/python[^/]+/site-packages$", "", where)
+            pip = f"{env}/bin/pip" if env != where and not env.startswith("~/.local") else "pip"
+            want = f'"{h.name}>={fixed.split(",")[0].strip()}"' if fixed else h.name
+            return f"{pip} install -U {want}"
+        return f"cd {where} && npm audit fix"
 
     # --------------------------------------------------------- 3 network
     def network(self):
@@ -215,7 +256,7 @@ class Sweep:
         weak_n = len(feeds.suspicious_ips())
         self.line(f"{len(peers)} open connection(s) compared with {len(bad)} known malware servers and "
                   f"{weak_n} IPs on several blocklists" if bad or weak_n else
-                  ui.yellow("no feed yet: run guardpost update"))
+                  ui.yellow("no feed yet: run sentrix update"))
         weak = feeds.suspicious_ips()
         for ip, proc in peers:
             if ip in weak and ip not in bad:
@@ -318,6 +359,7 @@ class Sweep:
         if not shutil.which("dpkg"):
             self.line(ui.dim("skipped: needs dpkg (Debian-based systems)"))
             return
+        self.detail("comparing every system file with its package (dpkg --verify, takes a while)")
         out = _run(["dpkg", "--verify"], 900)
         changed = []
         for l in out.splitlines():
@@ -348,6 +390,7 @@ class Sweep:
         stray = []
         mods = [l.split()[0] for l in open("/proc/modules")] if os.path.exists("/proc/modules") else []
         for m in mods:
+            self.detail(f"kernel module {m}")
             fn = _run(["modinfo", "-n", m], 10).strip()
             if not fn or fn.startswith("(builtin)"):
                 continue
@@ -383,11 +426,16 @@ class Sweep:
             self.warns.append(f"{len(elves)} program file(s) in temp folders.")
         targets = [str(HOME / "Downloads"), "/tmp", "/var/tmp", "/dev/shm", str(HOME / ".local/bin"),
                    str(HOME / ".config/autostart")]
-        targets = [t for t in targets if os.path.isdir(t)]
+        from . import config
+        targets += [os.path.expanduser(str(p)) for p in config.get("sweep_folders")]
+        targets = list(dict.fromkeys(t for t in targets if os.path.isdir(t)))
         ydir = feeds.yara_dir()
-        if shutil.which("yara") and ydir:
+        if not config.get("use_yara"):
+            self.line(ui.dim("YARA: off (use_yara in sentrix.conf)"))
+        elif shutil.which("yara") and ydir:
             rules = sorted(str(p) for p in ydir.glob("*.yar"))
             hits = set()
+            self.detail(f"YARA: {len(rules)} rule files on {len(targets)} folders")
             for chunk in range(0, len(rules), 200):
                 out = _run(["yara", "-r", "-w", "-f", "-N", *rules[chunk:chunk + 200], *targets], 900)
                 hits |= {l.strip() for l in out.splitlines() if l.strip()}
@@ -398,9 +446,12 @@ class Sweep:
             else:
                 self.line(ui.green(f"YARA: {len(rules)} rule files, no matches") + ui.dim(f" in {', '.join(targets)}"))
         else:
-            self.line(ui.dim("YARA: not installed (sudo apt install yara, then guardpost update)"))
-        cs = shutil.which("clamdscan") or shutil.which("clamscan")
-        if cs:
+            self.line(ui.dim("YARA: not installed (sudo apt install yara, then sentrix update)"))
+        cs = (shutil.which("clamdscan") or shutil.which("clamscan")) if config.get("use_clamav") else None
+        if not config.get("use_clamav"):
+            self.line(ui.dim("ClamAV: off (use_clamav in sentrix.conf)"))
+        elif cs:
+            self.detail("ClamAV: loading signatures, then scanning " + ", ".join(t.replace(str(HOME), "~") for t in targets))
             out = _run([cs, "--infected", "--no-summary", *(["-r"] if cs.endswith("clamscan") else ["--fdpass", "-m"]), *targets], 3600)
             found = [l for l in out.splitlines() if l.endswith("FOUND")]
             for f in found[:20]:
@@ -419,16 +470,25 @@ class Sweep:
         steps = [("updates", self.os_packages), ("packages", self.language_packages), ("network", self.network),
                  ("processes", self.processes), ("startup", self.startup), ("integrity", self.integrity),
                  ("files", self.files)]
-        for name, fn in steps:
-            if parts and name not in parts:
-                continue
-            try:
-                fn()
-            except Exception as e:
-                self.line(ui.yellow(f"{name} check failed: {e}"))
+        labels = {"updates": "System updates", "packages": "Installed pip/npm/cargo packages",
+                  "network": "Network connections", "processes": "Running programs", "startup": "Start-up places",
+                  "integrity": "System files and kernel modules", "files": "YARA and ClamAV file scan"}
+        todo = [(n, fn) for n, fn in steps if not parts or n in parts]
+        for i, (name, fn) in enumerate(todo, 1):
+            a0, w0 = len(self.alerts), len(self.warns)
+            with progress.Step(f"[{i}/{len(todo)}] {labels[name]}") as st:
+                self.step = st
+                try:
+                    fn()
+                except Exception as e:
+                    self.line(ui.yellow(f"{name} check failed: {e}"))
+                result = ("PROBLEM FOUND" if len(self.alerts) > a0 else
+                          "worth a look" if len(self.warns) > w0 else "ok")
+                st.done(f"[{i}/{len(todo)}] {labels[name]}: {result}")
+            self.step = None
         head = [ui.h1(f"System sweep  {dt.datetime.now():%a %d %b %H:%M}"),
                 ui.dim(f"Threat feeds updated {age:.0f} day(s) ago." if age is not None else
-                       "Threat feeds never updated: run guardpost update") + ui.dim(f"  Took {time.time() - t0:.0f} s.")]
+                       "Threat feeds never updated: run sentrix update") + ui.dim(f"  Took {time.time() - t0:.0f} s.")]
         verdict = [ "", ui.h2("Verdict")]
         verdict += [ui.red(f"   ! {a}") for a in self.alerts]
         verdict += [ui.yellow(f"   - {w}") for w in dict.fromkeys(self.warns)]
@@ -442,16 +502,18 @@ class Sweep:
 
 
 def sweep(parts=None, save=True):
-    text, alerts, summary = Sweep().run(parts)
+    """(text with ui colours, alerts, summary, saved report)"""
+    from . import report
+    with ui.colored():
+        sw = Sweep()
+        text, alerts, summary = sw.run(parts)
+    path = None
     if save:
-        REPORTS.mkdir(parents=True, exist_ok=True)
-        p = REPORTS / dt.datetime.now().strftime("%Y-%m-%d_%H%M%S.txt")
-        p.write_text(ui.strip(text) + "\n")
-        for old in sorted(REPORTS.glob("*.txt"))[:-30]:
-            old.unlink()
-    return text, alerts, summary
+        verdict = "alert" if alerts else "review" if sw.warns else "clear"
+        path = report.save(report.build("sweep", text, verdict, summary, alerts, list(dict.fromkeys(sw.warns))))
+    return text, alerts, summary, path
 
 
 def latest() -> Path | None:
-    r = sorted(REPORTS.glob("*.txt"))
-    return r[-1] if r else None
+    from . import report
+    return report.latest("sweep")

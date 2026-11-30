@@ -7,11 +7,11 @@
 <path d="M863,221 V235 H849" fill="none" stroke="#22d3ee" stroke-width="2"/>
 <line x1="22" y1="32" x2="845" y2="32" stroke="#22d3ee" stroke-opacity="0.25"/>
 <text x="22" y="22" fill="#22d3ee" font-size="12">$ npm install esbuild</text>
-<text x="22.0" y="52" fill="#6b7f8e" textLength="646.8" lengthAdjust="spacingAndGlyphs">guardpost: working out every package this install pulls in (nothing runs) ...</text>
-<text x="22.0" y="71" fill="#6b7f8e" textLength="613.2" lengthAdjust="spacingAndGlyphs">guardpost: looking up 96 packages in the known-malware database (OSV) ...</text>
-<text x="22.0" y="90" fill="#6b7f8e" textLength="823.2" lengthAdjust="spacingAndGlyphs">guardpost: downloading and reading 1 package(s) that run code on install or that you asked for ...</text>
-<text x="22.0" y="109" fill="#d7e3ea" textLength="420.0" lengthAdjust="spacingAndGlyphs">guardpost (before install): 96 package(s) checked:</text>
-<text x="450.4" y="109" fill="#facc15" textLength="50.4" lengthAdjust="spacingAndGlyphs">REVIEW</text>
+<text x="22.0" y="52" fill="#6b7f8e" textLength="630.0" lengthAdjust="spacingAndGlyphs">sentrix: working out every package this install pulls in (nothing runs) ...</text>
+<text x="22.0" y="71" fill="#6b7f8e" textLength="596.4" lengthAdjust="spacingAndGlyphs">sentrix: looking up 96 packages in the known-malware database (OSV) ...</text>
+<text x="22.0" y="90" fill="#6b7f8e" textLength="806.4" lengthAdjust="spacingAndGlyphs">sentrix: downloading and reading 1 package(s) that run code on install or that you asked for ...</text>
+<text x="22.0" y="109" fill="#d7e3ea" textLength="403.2" lengthAdjust="spacingAndGlyphs">sentrix (before install): 96 package(s) checked:</text>
+<text x="433.6" y="109" fill="#facc15" textLength="50.4" lengthAdjust="spacingAndGlyphs">REVIEW</text>
 <text x="30.4" y="128" fill="#facc15" textLength="33.6" lengthAdjust="spacingAndGlyphs">WARN</text>
 <text x="80.8" y="128" fill="#d7e3ea" textLength="126.0" lengthAdjust="spacingAndGlyphs">esbuild@0.28.2:</text>
 <text x="215.2" y="128" fill="#d7e3ea" font-weight="bold" textLength="336.0" lengthAdjust="spacingAndGlyphs">npm &#x27;postinstall&#x27; script runs on install</text>

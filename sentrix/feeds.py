@@ -1,4 +1,4 @@
-"""Threat feeds kept on disk and refreshed weekly by `guardpost update`.
+"""Threat feeds kept on disk and refreshed weekly by `sentrix update`.
 
 - CISA KEV: vulnerabilities attackers are exploiting right now.
 - abuse.ch Feodo Tracker and SSLBL: IPs of live botnet/malware command servers.
@@ -17,7 +17,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "guardpost" / "feeds"
+DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "sentrix" / "feeds"
 FEEDS = {
     "kev.json": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
     "feodo-ips.json": "https://feodotracker.abuse.ch/downloads/ipblocklist.json",
@@ -29,7 +29,7 @@ YARA_URL = "https://github.com/elastic/protections-artifacts/archive/refs/heads/
 
 
 def _fetch(url: str, timeout: int = 120) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "guardpost"})
+    req = urllib.request.Request(url, headers={"User-Agent": "sentrix"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
@@ -37,9 +37,11 @@ def _fetch(url: str, timeout: int = 120) -> bytes:
 def update(verbose: bool = True) -> list[str]:
     DIR.mkdir(parents=True, exist_ok=True)
     msgs = []
+    from . import progress
     for name, url in FEEDS.items():
         try:
-            data = _fetch(url)
+            with progress.Step(f"Downloading {name}", quiet_done=True):
+                data = _fetch(url)
             if name.endswith(".json"):
                 json.loads(data)
             (DIR / (name + ".new")).write_bytes(data)
@@ -49,7 +51,8 @@ def update(verbose: bool = True) -> list[str]:
             msgs.append(f"FAIL  {name}: {e} (keeping the old copy)")
     if shutil.which("yara"):
         try:
-            data = _fetch(YARA_URL, timeout=300)
+            with progress.Step("Downloading YARA rules", detail="Elastic protections-artifacts", quiet_done=True):
+                data = _fetch(YARA_URL, timeout=300)
             out = DIR / "yara.new"
             shutil.rmtree(out, ignore_errors=True)
             out.mkdir()

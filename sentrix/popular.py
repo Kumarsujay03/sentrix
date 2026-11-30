@@ -38,6 +38,9 @@ def is_popular(name: str, ecosystem: str, threshold: int = 2_000) -> bool:
     import json
     import urllib.parse
     import urllib.request
+    from . import config
+    if not config.get("online_lookups"):
+        return False
     key = (ecosystem, name.lower())
     if key in _POPULAR_CACHE:
         return _POPULAR_CACHE[key]
@@ -46,7 +49,7 @@ def is_popular(name: str, ecosystem: str, threshold: int = 2_000) -> bool:
            else f"https://pypistats.org/api/packages/{q.lower()}/recent")
     result = False
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "guardpost"})
+        req = urllib.request.Request(url, headers={"User-Agent": "sentrix"})
         with urllib.request.urlopen(req, timeout=4) as r:
             data = json.load(r)
         n = data.get("downloads") if ecosystem == "npm" else (data.get("data") or {}).get("last_week")
@@ -67,10 +70,13 @@ def first_published(name: str, ecosystem: str) -> str | None:
     import json
     import urllib.parse
     import urllib.request
+    from . import config
+    if not config.get("online_lookups"):
+        return None
     q = urllib.parse.quote(name, safe="@")
     url = f"https://registry.npmjs.org/{q}" if ecosystem == "npm" else f"https://pypi.org/pypi/{q}/json"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "guardpost", "Accept": "application/json"})
+        req = urllib.request.Request(url, headers={"User-Agent": "sentrix", "Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=6) as r:
             data = json.load(r)
         if ecosystem == "npm":

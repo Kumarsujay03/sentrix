@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly Sentrix sweep (runs at the next login if the laptop was off)
+
+[Timer]
+# change how often with sweep_every in ~/.config/sentrix/sentrix.conf
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

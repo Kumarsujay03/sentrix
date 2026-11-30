@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 API = "https://api.osv.dev/v1"
-CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "guardpost" / "osv"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "sentrix" / "osv"
 ECOSYSTEM = {"npm": "npm", "pypi": "PyPI", "cargo": "crates.io", "go": "Go"}
 
 
@@ -32,7 +32,7 @@ class Hit:
 
 def _post(path: str, body: dict, timeout: int = 30) -> dict:
     req = urllib.request.Request(f"{API}/{path}", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json", "User-Agent": "guardpost"})
+                                 headers={"Content-Type": "application/json", "User-Agent": "sentrix"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
 
@@ -46,7 +46,7 @@ def _get_vuln(vid: str) -> dict:
     except (OSError, ValueError):
         pass
     try:
-        req = urllib.request.Request(f"{API}/vulns/{vid}", headers={"User-Agent": "guardpost"})
+        req = urllib.request.Request(f"{API}/vulns/{vid}", headers={"User-Agent": "sentrix"})
         with urllib.request.urlopen(req, timeout=20) as r:
             data = json.load(r)
         cp.write_text(json.dumps(data))
@@ -85,6 +85,9 @@ def _fixed(v: dict, name: str) -> str:
 def query(packages: list[tuple[str, str, str]], details: bool = True, detail_limit: int = 300) -> list[Hit]:
     """packages: (ecosystem key or OSV ecosystem, name, version). Returns only packages with hits.
     Raises OSError-like exceptions when offline; callers decide what to do."""
+    from . import config
+    if not config.get("online_lookups"):
+        raise RuntimeError("online lookups are off (online_lookups in sentrix.conf)")
     pk = []
     for eco, name, ver in packages:
         e = ECOSYSTEM.get(eco, eco)

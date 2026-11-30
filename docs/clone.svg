@@ -7,8 +7,8 @@
 <path d="M955,544 V558 H941" fill="none" stroke="#22d3ee" stroke-width="2"/>
 <line x1="22" y1="32" x2="937" y2="32" stroke="#22d3ee" stroke-opacity="0.25"/>
 <text x="22" y="22" fill="#22d3ee" font-size="12">$ git clone https://github.com/recruiter-xyz/job-task</text>
-<text x="22.0" y="52" fill="#22d3ee" font-weight="bold" textLength="235.2" lengthAdjust="spacingAndGlyphs">[ guardpost scan: job-task ]</text>
-<text x="274.0" y="52" fill="#6b7f8e" textLength="117.6" lengthAdjust="spacingAndGlyphs">3 files, 0.8 s</text>
+<text x="22.0" y="52" fill="#22d3ee" font-weight="bold" textLength="218.4" lengthAdjust="spacingAndGlyphs">[ sentrix scan: job-task ]</text>
+<text x="257.2" y="52" fill="#6b7f8e" textLength="117.6" lengthAdjust="spacingAndGlyphs">3 files, 0.8 s</text>
 <text x="22.0" y="71" fill="#22d3ee" textLength="394.8" lengthAdjust="spacingAndGlyphs">-- Runs automatically when you install or build</text>
 <text x="47.2" y="90" fill="#d7e3ea" textLength="470.4" lengthAdjust="spacingAndGlyphs">npm install: runs &quot;postinstall&quot;: node tailwind.config.js</text>
 <text x="22.0" y="109" fill="#22d3ee" textLength="92.4" lengthAdjust="spacingAndGlyphs">-- Findings</text>

@@ -21,3 +21,21 @@ def bold(s: str) -> str: return _c("1", s)
 
 def strip(s: str) -> str:
     return re.sub(r"\033\[[0-9;]*m", "", s)
+
+
+class colored:
+    """Colour codes on inside the block even when not on a terminal. Reports
+    are built this way: the codes say which lines are warnings, then they are
+    stripped for the terminal (if it has no colour) and for text files."""
+    def __enter__(self):
+        global COLOR
+        self.was, COLOR = COLOR, True
+
+    def __exit__(self, *exc):
+        global COLOR
+        COLOR = self.was
+
+
+def out(s: str) -> str:
+    """Text built inside `colored`, ready for this terminal."""
+    return s if COLOR else strip(s)

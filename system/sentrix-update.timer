@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily Guardpost update (threat feeds and new releases)
+Description=Daily Sentrix update (threat feeds and new releases)
 
 [Timer]
 OnCalendar=daily

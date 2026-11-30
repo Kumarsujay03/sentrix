@@ -1,5 +1,5 @@
 {
- "_comment": "guardpost detection patterns (Python regex). Kept as data so the scanner's own source doesn't match them.",
+ "_comment": "sentrix detection patterns (Python regex). Kept as data so the scanner's own source doesn't match them.",
  "line_rules": [
   {
    "severity": "high",

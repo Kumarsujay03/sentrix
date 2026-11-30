@@ -6,7 +6,7 @@
 <path d="M4,430 V444 H18" fill="none" stroke="#22d3ee" stroke-width="2"/>
 <path d="M854,430 V444 H840" fill="none" stroke="#22d3ee" stroke-width="2"/>
 <line x1="22" y1="32" x2="836" y2="32" stroke="#22d3ee" stroke-opacity="0.25"/>
-<text x="22" y="22" fill="#22d3ee" font-size="12">$ guardpost sweep</text>
+<text x="22" y="22" fill="#22d3ee" font-size="12">$ sentrix sweep</text>
 <text x="22.0" y="52" fill="#22d3ee" font-weight="bold" textLength="285.6" lengthAdjust="spacingAndGlyphs">[ System sweep  Mon 23 Nov 12:06 ]</text>
 <text x="22.0" y="71" fill="#6b7f8e" textLength="285.6" lengthAdjust="spacingAndGlyphs">Threat feeds updated 0 day(s) ago.</text>
 <text x="324.4" y="71" fill="#6b7f8e" textLength="84.0" lengthAdjust="spacingAndGlyphs">Took 71 s.</text>

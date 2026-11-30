@@ -1,0 +1,9 @@
+[Unit]
+Description=Sentrix: refresh threat feeds and install a new sentrix release if there is one
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/sentrix update --timer
+Nice=15
+TimeoutStartSec=20min

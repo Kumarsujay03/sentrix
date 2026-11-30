@@ -1,9 +1,11 @@
 """Self-update from GitHub releases.
 
-A release carries guardpost-<version>.tar.gz and its .sha256. The update
+A release carries sentrix-<version>.tar.gz and its .sha256 (plus the same
+archive as guardpost-<version>.tar.gz, which is what copies installed under
+the old name, Guardpost, look for). The update
 downloads both, checks the checksum, unpacks the archive and runs its
 install.sh, which installs it next to the old version under
-~/.local/share/guardpost/app/ and switches the `current` link to it, so a
+~/.local/share/sentrix/app/ and switches the `current` link to it, so a
 failed update leaves the old version working.
 """
 from __future__ import annotations
@@ -22,7 +24,7 @@ from pathlib import Path
 
 from . import __version__
 
-REPO = os.environ.get("GUARDPOST_REPO", "Kumarsujay03/guardpost")
+REPO = os.environ.get("SENTRIX_REPO", "Kumarsujay03/sentrix")
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
 
 
@@ -31,7 +33,7 @@ def _v(s: str) -> tuple:
 
 
 def _get(url: str, timeout: int = 60) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "guardpost", "Accept": "application/vnd.github+json"})
+    req = urllib.request.Request(url, headers={"User-Agent": "sentrix", "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
@@ -41,7 +43,7 @@ def latest() -> tuple[str, str, str, str]:
     rel = json.loads(_get(API, 30))
     version = rel["tag_name"].lstrip("v")
     assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
-    name = f"guardpost-{version}.tar.gz"
+    name = f"sentrix-{version}.tar.gz"
     if name not in assets or name + ".sha256" not in assets:
         raise RuntimeError(f"release {version} has no {name} and checksum")
     return version, assets[name], assets[name + ".sha256"], rel.get("html_url", "")
@@ -68,10 +70,10 @@ def install(version: str, tar_url: str, sum_url: str) -> None:
     got = hashlib.sha256(data).hexdigest()
     if got != want:
         raise RuntimeError(f"checksum mismatch (got {got[:12]}, release says {want[:12]}); not installed")
-    tmp = Path(tempfile.mkdtemp(prefix="guardpost-update-"))
+    tmp = Path(tempfile.mkdtemp(prefix="sentrix-update-"))
     try:
         _extract(data, tmp)
-        src = tmp / f"guardpost-{version}"
+        src = tmp / f"sentrix-{version}"
         if not (src / "install.sh").is_file():
             raise RuntimeError("archive has no install.sh")
         r = subprocess.run(["bash", str(src / "install.sh"), "--update"], capture_output=True, text=True, timeout=600)

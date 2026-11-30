@@ -13,11 +13,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from guardpost import popular  # noqa: E402
-from guardpost.scanner import HIGH, MEDIUM, Scan  # noqa: E402
+from sentrix import popular  # noqa: E402
+from sentrix.scanner import HIGH, MEDIUM, Scan  # noqa: E402
 
 # Samples are assembled from pieces so this file itself doesn't match the
-# rules (guardpost scans its own source clean). J joins the pieces.
+# rules (sentrix scans its own source clean). J joins the pieces.
 J = "".join
 DEV_TCP = J(["/dev/", "tcp/"])
 HOOK = J(["https://discord.com/api/", "webhooks/1/x"])
@@ -134,14 +134,14 @@ class Layer2(unittest.TestCase):
 
     def test_integrity(self):
         import hashlib
-        from guardpost import deps
+        from sentrix import deps
         data = b"package"
         good = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()
         self.assertTrue(deps._check_integrity(data, good))
         self.assertFalse(deps._check_integrity(b"swapped", good))
 
     def test_npm_tree(self):
-        from guardpost import deps
+        from sentrix import deps
         lock = {"packages": {"": {"name": "app"},
                              "node_modules/a": {"version": "1.0.0", "hasInstallScript": True, "resolved": "https://r/a.tgz"},
                              "node_modules/@s/b": {"version": "2.0.0"},
@@ -154,6 +154,155 @@ class Layer2(unittest.TestCase):
         self.assertNotIn("Reverse shell", t)
         t, _ = titles(repo({"x.py": J(["os.du", "p2(s.fileno(), 0)\n"])}), HIGH)
         self.assertIn("Reverse shell", t)
+
+
+class Settings(unittest.TestCase):
+    def setUp(self):
+        from sentrix import config
+        self.config = config
+        self.dir = Path(tempfile.mkdtemp(prefix="gp-conf-"))
+        self.old = (config.DIR, config.FILE, config.OLD_JSON)
+        config.DIR, config.FILE, config.OLD_JSON = self.dir, self.dir / "sentrix.conf", self.dir / "config.json"
+
+    def tearDown(self):
+        self.config.DIR, self.config.FILE, self.config.OLD_JSON = self.old
+
+    def test_every_setting_listed_and_defaults_commented(self):
+        c = self.config
+        c.init("someone")
+        text = c.FILE.read_text()
+        for name in c.DEFAULTS:
+            self.assertRegex(text, rf"(?m)^(# )?{name} = ", name)
+        active, seen = c.read_file()
+        self.assertEqual(active, {"trusted_owners": ["someone"]})
+        self.assertEqual(seen, set(c.DEFAULTS))
+        self.assertEqual(c.get("quiet_hours"), [3, 8])
+
+    def test_edit_and_bad_values(self):
+        c = self.config
+        c.init()
+        t = c.FILE.read_text().replace("# auto_update = true", "auto_update = false") \
+                              .replace("# after_install_seconds = 60", "after_install_seconds = \"lots\"")
+        c.FILE.write_text(t)
+        self.assertFalse(c.get("auto_update"))
+        self.assertEqual(c.get("after_install_seconds"), 60)  # wrong kind: default
+        self.assertTrue(any("after_install_seconds" in p for p in c.problems()))
+
+    def test_migrates_json_and_adds_new_settings(self):
+        c = self.config
+        c.OLD_JSON.write_text(json.dumps({"quiet_hours": [1, 6], "owners": [], "trusted_owners": ["me"]}))
+        self.assertEqual(c.init(), "created")
+        self.assertEqual(c.read_file()[0], {"quiet_hours": [1, 6], "trusted_owners": ["me"]})
+        self.assertFalse(c.OLD_JSON.exists())
+        # an older file missing a setting gets it added, commented out
+        lines = [l for l in c.FILE.read_text().splitlines() if not l.startswith("# use_yara")]
+        c.FILE.write_text("\n".join(lines))
+        self.assertIn("use_yara", c.init())
+        self.assertIn("# use_yara = true", c.FILE.read_text())
+        self.assertEqual(c.init(), "up to date")
+
+
+class BootNoise(unittest.TestCase):
+    def test_routine_updates_are_not_changes(self):
+        from sentrix import bootaudit as b
+        old = {"Services that start at boot": ["snap-brave-709.mount enabled enabled", "ssh.service enabled enabled"],
+               "System service files": {"/etc/systemd/system/snap.hwctl.daemon.service": "aaa"},
+               "Browser extensions": ["abc"],
+               "Listening ports": ["tcp 127.0.0.1:631 (this laptop only)"]}
+        new = {"Services that start at boot": ["snap-brave-713.mount enabled enabled", "ssh.service enabled enabled"],
+               "System service files": {"/etc/systemd/system/snap.hwctl.daemon.service": "bbb"},
+               "Browser extensions": ["abc", "Temp"],
+               "Listening ports": ["tcp 127.0.0.1:631 (this laptop only)",
+                                   "udp [fe80::1]%wlan0:546 (OPEN TO THE NETWORK)",
+                                   "udp 0.0.0.0:56280 (OPEN TO THE NETWORK)"]}
+        self.assertEqual(b.diff_snapshots(old, new), [])
+
+    def test_real_changes_still_show(self):
+        from sentrix import bootaudit as b
+        old = {"Services that start at boot": ["ssh.service enabled enabled"], "Listening ports": []}
+        new = {"Services that start at boot": ["ssh.service enabled enabled", "evil.service enabled enabled"],
+               "Listening ports": ["tcp 0.0.0.0:4444 (OPEN TO THE NETWORK)"]}
+        keys = [k for k, _ in b.diff_snapshots(old, new)]
+        self.assertEqual(keys, ["Services that start at boot", "Listening ports"])
+
+
+class Reports(unittest.TestCase):
+    def test_sections_and_severities_from_colours(self):
+        from sentrix import report, ui
+        with ui.colored():
+            text = "\n".join([ui.h1("Login audit  Mon 30 Nov 08:00"), ui.dim("Covering a week."), "",
+                              ui.h2("Failed attempts"), ui.red("   08:01  wrong password"),
+                              ui.h2("Admin commands (sudo)"), "   2 command(s) run", ui.dim("      08:02  me: ls"),
+                              ui.h2("Verdict"), ui.red("   ! one thing"), ui.yellow("   - a note"),
+                              ui.green("   All clear")])
+        title, head, sections = report.parse(text)
+        self.assertEqual(title, "Login audit  Mon 30 Nov 08:00")
+        self.assertEqual(head, ["Covering a week."])
+        self.assertEqual([s["title"] for s in sections], ["Failed attempts", "Admin commands (sudo)", "Verdict"])
+        self.assertEqual(sections[0]["items"][0]["sev"], "high")
+        self.assertEqual(sections[1]["items"][0]["detail"], ["08:02  me: ls"])
+        self.assertEqual([(i["sev"], i["text"]) for i in sections[2]["items"]],
+                         [("high", "one thing"), ("warn", "a note"), ("ok", "All clear")])
+
+    def test_saved_and_listed_with_old_text_reports(self):
+        from sentrix import report, ui
+        d = Path(tempfile.mkdtemp(prefix="gp-rep-"))
+        old = (report.REPORTS, dict(report.LEGACY))
+        report.REPORTS, report.LEGACY = d / "reports", {"boot": d / "boot", "sweep": d / "sweep"}
+        try:
+            (d / "boot").mkdir()
+            (d / "boot" / "2026-11-01_080000.txt").write_text("[ Boot audit ]\n-- Verdict\n   ! odd login\n")
+            with ui.colored():
+                rep = report.build("clone", ui.h2("Findings") + "\n" + ui.red(" HIGH ") + " bad", "alert", "DANGER")
+            path = report.save(rep)
+            rows = report.all_reports()
+            self.assertEqual([r[1] for r in rows], ["clone", "boot"])
+            self.assertEqual(report.load(path)["sections"][0]["items"][0], {"text": "bad", "sev": "high", "detail": []})
+            legacy = report.load(rows[1][2])
+            self.assertEqual((legacy["verdict"], legacy["alerts"]), ("alert", ["odd login"]))
+        finally:
+            report.REPORTS, report.LEGACY = old
+
+    def test_notification_text_is_escaped(self):
+        from sentrix import report
+        self.assertEqual(report._gv("it's a \\ test\n"), "'it\\'s a \\\\ test\\n'")
+
+
+class ViewerStart(unittest.TestCase):
+    def test_dbus_activation_arguments_reach_glib(self):
+        # GNOME starts `sentrix viewer --gapplication-service`; argparse must not see it
+        import types
+        from sentrix import cli
+        seen = []
+        fake = types.ModuleType("sentrix.viewer")
+        fake.main = lambda argv: seen.append(argv) or 0
+        old = sys.modules.get("sentrix.viewer")
+        sys.modules["sentrix.viewer"] = fake
+        import sentrix
+        old_attr = getattr(sentrix, "viewer", None)
+        sentrix.viewer = fake
+        try:
+            self.assertEqual(cli.main(["viewer", "--gapplication-service"]), 0)
+        finally:
+            if old is not None:
+                sys.modules["sentrix.viewer"] = old
+                sentrix.viewer = old_attr
+            else:
+                sys.modules.pop("sentrix.viewer", None)
+                if hasattr(sentrix, "viewer"):
+                    del sentrix.viewer
+        self.assertEqual(seen, [["sentrix-viewer", "--gapplication-service"]])
+
+
+class BootEvents(unittest.TestCase):
+    def test_face_spoof_is_its_own_section(self):
+        from sentrix import bootaudit as b
+        boot = b.Boot("x", 0, 10)
+        b.classify(boot, 1, "facelockd", "auth sujay: rejected spoof=True score=0.1")
+        b.classify(boot, 2, "facelockd", "auth sujay: rejected other=True")
+        b.classify(boot, 3, "gdm-password]", "pam_unix(gdm-password:auth): authentication failure; logname= uid=0 user=sujay")
+        self.assertEqual(len(boot.face), 2)
+        self.assertEqual(len(boot.failures), 1)
 
 
 class Clean(unittest.TestCase):

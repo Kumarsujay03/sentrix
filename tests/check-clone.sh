@@ -29,5 +29,5 @@ grep -q "DANGER" <<<"$out" || fail "the clone hook didn't report DANGER"
 [ -f cloned/package.json ] || fail "the clone itself didn't finish"
 echo "ok    clone hook caught the planted repo"
 cd cloned
-if guardpost guard npm -- install </dev/null >/dev/null 2>&1; then fail "npm guard let the planted repo install"; fi
+if sentrix guard npm -- install </dev/null >/dev/null 2>&1; then fail "npm guard let the planted repo install"; fi
 echo "ok    npm install refused without a yes"

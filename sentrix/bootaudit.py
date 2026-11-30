@@ -1,4 +1,4 @@
-"""Morning boot audit: what happened to this laptop since the last check.
+"""Login audit: what happened to this laptop since the last check.
 
 Reads the systemd journal (the user must be in the adm group, as on Ubuntu)
 and compares a snapshot of the places malware uses to stay on a machine
@@ -18,24 +18,22 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import ui
+from . import report, ui
+from .report import STATE
 
-STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "guardpost"
-REPORTS = STATE / "boot"
 SNAPSHOT = STATE / "snapshot.json"
 LAST_RUN = STATE / "last-run"
-CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "guardpost" / "config.json"
 
-DEFAULT_CONFIG = {
-    # boots or wake-ups in these hours (24 h clock, start..end) are pointed out
-    "quiet_hours": [3, 8],
-    # users allowed to log in; empty means just the user running guardpost
-    "owners": [],
-    # GitHub owners whose repos install without a check (your own account)
-    "trusted_owners": [],
-}
-
-# one journal search for every event the report uses
+# Journal fields the events come from. journalctl finds these through the
+# journal's index, so it reads only those entries instead of every message
+# since the last check (a plain -g search read ~250 MB of journal files at
+# login). Facilities 4 and 10 are auth/authpriv: every PAM login, failure and
+# sudo line, whatever program logged it. The kernel gives the boot command
+# line and USB; logind and systemd-sleep the lid and sleep.
+JOURNAL_MATCHES = ["SYSLOG_FACILITY=4", "SYSLOG_FACILITY=10", "+", "_TRANSPORT=kernel", "+",
+                   "SYSLOG_IDENTIFIER=facelockd", "SYSLOG_IDENTIFIER=systemd-logind",
+                   "SYSLOG_IDENTIFIER=systemd-sleep"]
+# and within those, the lines the report uses
 EVENT_RE = (
     r"session opened for user|authentication failure|incorrect password attempt|"
     r"^auth \S+: |unlock for \S+:|stands down|Kernel command line:|"
@@ -66,17 +64,14 @@ class Boot:
     wakes: list = field(default_factory=list)       # time
     usb: list = field(default_factory=list)         # (time, text)
     sudo: list = field(default_factory=list)        # (time, text)
+    face: list = field(default_factory=list)        # (time, text): someone else or a photo
     notes: list = field(default_factory=list)
 
 
 def load_config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
-    try:
-        cfg.update(json.loads(CONFIG.read_text()))
-    except (OSError, ValueError):
-        pass
-    if not cfg["owners"]:
-        cfg["owners"] = [pwd.getpwuid(os.getuid()).pw_name]
+    from . import config
+    cfg = config.load()
+    cfg["quiet_hours"] = config.get("quiet_hours")
     return cfg
 
 
@@ -101,11 +96,28 @@ def list_boots(since: float) -> list[Boot]:
     return boots
 
 
+def journal_lines(*args: str, timeout: int = 120):
+    """journalctl output one line at a time, so it's never all in memory."""
+    try:
+        p = subprocess.Popen(["journalctl", "--no-pager", "-q", *args], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, errors="replace")
+    except OSError:
+        return
+    deadline = time.time() + timeout
+    try:
+        for line in p.stdout:
+            yield line
+            if time.time() > deadline:
+                break
+    finally:
+        p.kill()
+        p.wait()
+
+
 def read_events(boots: list[Boot], since: float) -> None:
     by_id = {b.boot_id: b for b in boots}
-    out = journal("--since", f"@{int(since)}", "-o", "json", "-g", EVENT_RE,
-                  "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_BOOT_ID,_COMM", timeout=120)
-    for line in out.splitlines():
+    for line in journal_lines("--since", f"@{int(since)}", "-o", "json", "-g", EVENT_RE,
+                              "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_BOOT_ID,_COMM", *JOURNAL_MATCHES):
         try:
             e = json.loads(line)
         except ValueError:
@@ -142,9 +154,9 @@ def classify(b: Boot, t: float, ident: str, msg: str) -> None:
     elif ident == "facelockd" and (m := FACE_RE.match(msg)):
         user, result = m.groups()
         if "other=True" in msg:
-            b.failures.append((t, f"face unlock: a face you marked as someone else tried to unlock {user}"))
+            b.face.append((t, f"a face you marked as someone else tried to unlock {user}"))
         elif "spoof=True" in msg and result != "matched":
-            b.failures.append((t, f"face unlock: a photo or screen was held up for {user}"))
+            b.face.append((t, f"a photo or screen was held up to unlock {user}"))
         if result == "matched":
             b.unlocks.append((t, "face", user))
     elif ident == "facelockd" and (m := UNLOCK_RE.match(msg)):
@@ -209,15 +221,60 @@ def _lines(cmd: list[str]) -> list[str]:
         return []
 
 
+# UDP ports every desktop uses: DHCP, DHCPv6, NTP, mDNS, SSDP, LLMNR
+QUIET_UDP = {"67", "68", "123", "546", "547", "1900", "5353", "5355"}
+
+
+def _port_label(proto: str, local: str) -> str | None:
+    """A listening port worth tracking, or None for normal desktop noise."""
+    addr, _, port = local.rpartition(":")
+    if re.match(r"(127\.|\[::1\]|::1|localhost)", addr) or "%lo" in addr:
+        return f"{proto} {local} (this laptop only)"
+    if re.match(r"\[?fe80:|224\.|\[?ff0", addr):
+        return None  # link-local and multicast: only the local network link, used by DHCPv6 and mDNS
+    if proto == "udp" and (port in QUIET_UDP or (port.isdigit() and int(port) >= 32768)):
+        return None  # standard desktop services and the random ports browsers open for calls and QUIC
+    return f"{proto} {local} (OPEN TO THE NETWORK)"
+
+
+SNAP_MOUNT = re.compile(r"^(snap-.+?)-[0-9]+(\.mount)\b")
+
+
+def normalize(snap: dict) -> dict:
+    """Make the snapshot stable across routine updates, so diffs show real changes:
+    snap revisions (snap-brave-709.mount -> snap-brave.mount), files snapd
+    rewrites on every refresh, and the folder browsers use while updating extensions."""
+    out = dict(snap)
+    units = out.get("Services that start at boot")
+    if isinstance(units, list):
+        out["Services that start at boot"] = sorted({SNAP_MOUNT.sub(r"\1\2", u) for u in units})
+    files = out.get("System service files")
+    if isinstance(files, dict):
+        out["System service files"] = {k: ("updated by snapd" if "/snap." in k else v) for k, v in files.items()}
+    ext = out.get("Browser extensions")
+    if isinstance(ext, list):
+        out["Browser extensions"] = [e for e in ext if e != "Temp"]
+    ports = out.get("Listening ports")
+    if isinstance(ports, list):
+        kept = []
+        for l in ports:
+            m = re.match(r"(\w+) (\S+) \(", l)
+            lab = _port_label(m.group(1), m.group(2)) if m else l
+            if lab:
+                kept.append(lab)
+        out["Listening ports"] = sorted(set(kept))
+    return out
+
+
 def snapshot() -> dict:
     home_units = ["~/.config/systemd/user/*", "~/.config/systemd/user/*/*"]
     ports = []
     for l in _lines(["ss", "-tulnH"]):
         parts = l.split()
         if len(parts) >= 5:
-            local = parts[4]
-            scope = "this laptop only" if re.match(r"(127\.|\[::1\]|::1|localhost)", local) or "%lo" in local else "OPEN TO THE NETWORK"
-            ports.append(f"{parts[0]} {local} ({scope})")
+            label = _port_label(parts[0], parts[4])
+            if label:
+                ports.append(label)
     users = []
     try:
         for p in pwd.getpwall():
@@ -268,6 +325,7 @@ def snapshot() -> dict:
 
 
 def diff_snapshots(old: dict, new: dict) -> list[tuple[str, list[str]]]:
+    old, new = normalize(old), normalize(new)
     changes = []
     for key, now in new.items():
         before = old.get(key)
@@ -337,13 +395,20 @@ def span(seconds: float) -> str:
 
 
 def in_quiet(t: float, quiet: list[int]) -> bool:
+    if not quiet or len(quiet) != 2:
+        return False
     h = dt.datetime.fromtimestamp(t).hour
     a, b = quiet
     return a <= h < b if a <= b else (h >= a or h < b)
 
 
-def audit(days: float | None = None, save: bool = True) -> tuple[str, list[str], str]:
-    """Returns (report text, alerts, one-line summary)."""
+def audit(days: float | None = None, save: bool = True) -> tuple[str, list[str], str, Path | None]:
+    """Returns (report text with ui colours, alerts, one-line summary, saved report)."""
+    with ui.colored():
+        return _audit(days, save)
+
+
+def _audit(days: float | None, save: bool) -> tuple[str, list[str], str, Path | None]:
     cfg = load_config()
     owners = set(cfg["owners"])
     now = time.time()
@@ -359,13 +424,16 @@ def audit(days: float | None = None, save: bool = True) -> tuple[str, list[str],
     if boots:
         since = min(since, boots[0].start)
     current = current_boot_id()
-    read_events(boots, since)
-    check_shutdowns(boots, current)
+    from . import progress
+    with progress.Step("Reading the system log since the last check") as st:
+        read_events(boots, since)
+        check_shutdowns(boots, current)
+        st.done(f"Read the system log: {len(boots)} boot(s)")
 
     alerts: list[str] = []
     notes: list[str] = []
     L: list[str] = []
-    L.append(ui.h1(f"Boot audit  {fmt(now)}"))
+    L.append(ui.h1(f"Login audit  {fmt(now)}"))
     L.append(ui.dim(f"Covering {fmt(since)} to now ({span(now - since)}); {len(boots)} boot(s)."))
     L.append("")
 
@@ -380,33 +448,47 @@ def audit(days: float | None = None, save: bool = True) -> tuple[str, list[str],
                 L.append(f"   off   {fmt(prev.end)} -> {fmt(b.start)}   ({span(gap)}, nothing ran on Linux in between)")
         tag = " (this boot)" if b.boot_id == current else ""
         end = "now" if b.boot_id == current else fmt(b.end, date=False)
-        L.append(f"   on    {fmt(b.start)} -> {end}{tag}")
+        line = f"   on    {fmt(b.start)} -> {end}{tag}"
         if b.clean is False:
             notes.append(f"The boot at {fmt(b.start)} didn't shut down cleanly (battery ran out, a hard power-off or a crash).")
+            line = ui.yellow(line + "  (didn't shut down cleanly)")
         if b.cmdline and RECOVERY_RE.search(b.cmdline):
             alerts.append(f"The boot at {fmt(b.start)} used a recovery/rescue start-up ({RECOVERY_RE.search(b.cmdline).group(0).strip()}). "
                           "That gives a root shell without your password.")
+            line = ui.red(line + "  (recovery start-up)")
         if in_quiet(b.start, cfg["quiet_hours"]):
             alerts.append(f"The laptop was switched on at {fmt(b.start)}, inside your quiet hours "
                           f"({cfg['quiet_hours'][0]:02d}:00-{cfg['quiet_hours'][1]:02d}:00).")
+            line = ui.red(line + "  (quiet hours)")
         owned = [l for l in b.logins if l[1] in owners]
         if not b.logins and not b.unlocks and b.boot_id != current and b.end - b.start > 20:
             alerts.append(f"The laptop was switched on at {fmt(b.start)} for {span(b.end - b.start)} and nobody logged in. "
                           "Someone may have tried the login screen or started another system from the boot menu.")
+            line = ui.red(line + "  (nobody logged in)")
         elif not owned and b.logins:
             alerts.append(f"The boot at {fmt(b.start)} had logins, but none by you.")
+        L.append(line)
         prev = b
     L.append("")
 
-    L.append(ui.h2("Logins and unlocks"))
-    any_login = False
+    L.append(ui.h2("Logins by method"))
+    by_method: dict[str, int] = {}
     for b in boots:
         for t, user, method in b.logins:
-            any_login = True
-            mark = "" if user in owners else ui.red("  <- not you")
-            L.append(f"   {fmt(t)}  login   {user} by {method}{mark}")
+            by_method[method] = by_method.get(method, 0) + 1
+        for _, method, user in b.unlocks:
+            by_method[f"{method} unlock"] = by_method.get(f"{method} unlock", 0) + 1
+    if by_method:
+        L.append("   " + ", ".join(f"{m} x{n}" for m, n in sorted(by_method.items(), key=lambda x: -x[1])))
+    for b in boots:
+        for t, user, method in b.logins:
+            line = f"   {fmt(t)}  login   {user} by {method}"
             if user not in owners:
                 alerts.append(f"{user} logged in at {fmt(t)} by {method}.")
+                line = ui.red(line + "  <- not you")
+            elif method in ("SSH (remote)", "AUTOMATIC LOGIN", "text console"):
+                line = ui.red(line)
+            L.append(line)
             if method in ("SSH (remote)", "AUTOMATIC LOGIN", "text console"):
                 alerts.append(f"Login at {fmt(t)} by {method} ({user}); you normally log in at the screen.")
         gdm = [l for l in b.logins if l[2] in ("face", "fingerprint", "password")]
@@ -418,52 +500,70 @@ def audit(days: float | None = None, save: bool = True) -> tuple[str, list[str],
         for _, method, user in b.unlocks:
             counts[method] = counts.get(method, 0) + 1
         if counts:
-            any_login = True
             L.append(f"   {fmt(b.start, date=True)[:10]} boot: unlocks by " +
                      ", ".join(f"{m} x{n}" for m, n in sorted(counts.items())))
         for t, text in b.notes:
             L.append(ui.dim(f"   {fmt(t)}  {text}"))
-    if not any_login:
+    if not by_method:
         L.append("   none")
     L.append("")
 
     failures = [(t, x) for b in boots for t, x in b.failures]
     L.append(ui.h2("Failed attempts"))
     if failures:
+        bad = len(failures) >= 3
         for t, text in failures:
-            L.append(f"   {fmt(t)}  {text}")
-        others = [x for _, x in failures if "someone else" in x or "photo" in x]
-        if others:
-            alerts.append(f"{len(others)} face unlock attempt(s) by someone else or with a photo.")
-        if len(failures) - len(others) >= 3:
-            alerts.append(f"{len(failures) - len(others)} wrong password attempts.")
-        elif len(failures) > len(others):
-            notes.append(f"{len(failures) - len(others)} wrong password attempt(s), probably typos.")
+            L.append((ui.red if bad else ui.yellow)(f"   {fmt(t)}  {text}"))
+        if bad:
+            alerts.append(f"{len(failures)} wrong password attempts.")
+        else:
+            notes.append(f"{len(failures)} wrong password attempt(s), probably typos.")
     else:
-        L.append("   none")
+        L.append(ui.green("   none"))
+    L.append("")
+
+    face = [(t, x) for b in boots for t, x in b.face]
+    L.append(ui.h2("Face unlock: someone else or a photo"))
+    if face:
+        for t, text in face:
+            L.append(ui.red(f"   {fmt(t)}  {text}"))
+        alerts.append(f"{len(face)} face unlock attempt(s) by someone else or with a photo.")
+    else:
+        L.append(ui.green("   none"))
     L.append("")
 
     wakes = [t for b in boots for t in b.wakes]
     quiet_wakes = [t for t in wakes if in_quiet(t, cfg["quiet_hours"])]
     L.append(ui.h2("Wake-ups from sleep"))
-    L.append(f"   {len(wakes)} wake-up(s)" + (": " + ", ".join(fmt(t) for t in quiet_wakes) + " in quiet hours" if quiet_wakes else ""))
+    L.append(f"   {len(wakes)} wake-up(s)")
     for t in quiet_wakes:
+        L.append(ui.red(f"   {fmt(t)}  woke up inside your quiet hours"))
         alerts.append(f"The laptop woke from sleep at {fmt(t)}, inside your quiet hours.")
     L.append("")
 
     usb = [(t, x) for b in boots for t, x in b.usb]
+    L.append(ui.h2("USB storage"))
+    if usb:
+        L.append(f"   plugged in {len(usb)} time(s)")
+        for t, x in usb[:10]:
+            L.append(ui.dim(f"      {fmt(t)}  {x}"))
+    else:
+        L.append("   none plugged in")
+    L.append("")
+
     sudo = [(t, x) for b in boots for t, x in b.sudo]
-    L.append(ui.h2("USB storage and admin commands"))
-    L.append(f"   USB storage plugged in: {len(usb)} time(s)" + (" (" + ", ".join(fmt(t) for t, _ in usb[:6]) + ")" if usb else ""))
-    L.append(f"   sudo commands run: {len(sudo)}")
-    for t, x in sudo[-5:]:
+    L.append(ui.h2("Admin commands (sudo)"))
+    L.append(f"   {len(sudo)} command(s) run" + (", the latest:" if sudo else ""))
+    for t, x in sudo[-8:]:
         cmd = x.split("COMMAND=", 1)[1] if "COMMAND=" in x else x
         who = x.split(":", 1)[0].strip()
         L.append(ui.dim(f"      {fmt(t)}  {who}: {cmd[:110]}"))
     L.append("")
 
     L.append(ui.h2("Changes since the last check"))
-    new_snap = snapshot()
+    with progress.Step("Checking start-up places, ports, accounts and extensions") as st:
+        new_snap = snapshot()
+        st.done("Checked what's installed and set to start")
     try:
         old_snap = json.loads(SNAPSHOT.read_text())
     except (OSError, ValueError):
@@ -476,21 +576,25 @@ def audit(days: float | None = None, save: bool = True) -> tuple[str, list[str],
         risky = {"Library preload (a classic rootkit trick)", "SSH keys allowed to log in", "User accounts",
                  "Admin groups", "Programs that run as root (setuid)", "Login and password rules (PAM)"}
         for key, lines in changes:
-            L.append(f"   {key}:")
+            added = [l for l in lines if l.startswith(("+", "~"))]
+            colour = str
+            if key in risky and added:
+                alerts.append(f"{key}: {len(added)} new or changed. Check you did this.")
+                colour = ui.red
+            elif key == "Listening ports" and any("OPEN TO THE NETWORK" in l for l in added):
+                alerts.append("A program started listening on the network.")
+                colour = ui.red
+            elif added and not pkgs:
+                notes.append(f"{key}: {len(added)} new or changed, with no package installs to explain it.")
+                colour = ui.yellow
+            L.append(colour(f"   {key}: {len(lines)} change(s)"))
             L += [f"      {l}" for l in lines[:25]]
             if len(lines) > 25:
                 L.append(f"      ... and {len(lines) - 25} more")
-            added = [l for l in lines if l.startswith(("+", "~"))]
-            if key in risky and added:
-                alerts.append(f"{key}: {len(added)} new or changed. Check you did this.")
-            elif key == "Listening ports" and any("OPEN TO THE NETWORK" in l for l in added):
-                alerts.append("A program started listening on the network.")
-            elif added and not pkgs:
-                notes.append(f"{key}: {len(added)} new or changed, with no package installs to explain it.")
         if not changes:
-            L.append("   nothing changed")
+            L.append(ui.green("   nothing changed"))
     if pkgs:
-        L.append(f"   Packages ({len(pkgs)}):")
+        L.append(f"   Packages installed or removed: {len(pkgs)}")
         L += [f"      {p}" for p in pkgs[:30]]
         if len(pkgs) > 30:
             L.append(f"      ... and {len(pkgs) - 30} more")
@@ -512,31 +616,22 @@ def audit(days: float | None = None, save: bool = True) -> tuple[str, list[str],
     summary = (f"{len(alerts)} thing(s) to check: {alerts[0]}" if alerts else
                f"All clear. {len(boots)} boot(s), {logins_total} login(s), {len(failures)} failed attempt(s).")
     text = "\n".join(L)
+    path = None
     if save:
-        REPORTS.mkdir(parents=True, exist_ok=True)
-        path = REPORTS / dt.datetime.fromtimestamp(now).strftime("%Y-%m-%d_%H%M%S.txt")
-        path.write_text(ui.strip(text) + "\n")
+        rep = report.build("boot", text, "alert" if alerts else "review" if notes else "clear", summary, alerts, notes)
+        path = report.save(rep)
         SNAPSHOT.write_text(json.dumps(new_snap, indent=1))
         LAST_RUN.write_text(str(now))
-        for old in sorted(REPORTS.glob("*.txt"))[:-60]:
-            old.unlink()
-    return text, alerts, summary
+    return text, alerts, summary, path
 
 
 def latest_report() -> Path | None:
-    reports = sorted(REPORTS.glob("*.txt"))
-    return reports[-1] if reports else None
+    return report.latest("boot")
 
 
-def notify(summary: str, alerts: list[str], report: Path | None) -> None:
-    title = "Guardpost: check your laptop" if alerts else "Guardpost: all clear"
-    cmd = ["notify-send", "-a", "Guardpost", "-i", "security-high" if not alerts else "security-low",
-           "-u", "critical" if alerts else "normal"]
-    if report:
-        cmd += ["-A", "open=Open report", "-w"]
-    try:
-        r = subprocess.run(cmd + [title, summary], capture_output=True, text=True, timeout=600)
-        if report and r.stdout.strip() == "open":
-            subprocess.Popen(["xdg-open", str(report)], start_new_session=True)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+def notify(summary: str, alerts: list[str], path: Path | None) -> None:
+    from . import config
+    if not alerts and not config.get("notify_all_clear"):
+        return
+    title = "Sentrix: check your laptop" if alerts else "Sentrix: all clear"
+    report.notify(title, summary, path, urgent=bool(alerts), tag="boot")

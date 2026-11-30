@@ -31,7 +31,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import osv, ui
+from . import osv, progress, ui
 from .scanner import HIGH, LOW, MEDIUM, Finding, Scan
 
 MAX_DOWNLOAD = 40 * 1024 * 1024
@@ -55,7 +55,7 @@ class Report:
 
 
 def _fetch(url: str, limit: int = MAX_DOWNLOAD) -> bytes | None:
-    req = urllib.request.Request(url, headers={"User-Agent": "guardpost"})
+    req = urllib.request.Request(url, headers={"User-Agent": "sentrix"})
     with urllib.request.urlopen(req, timeout=60) as r:
         n = int(r.headers.get("Content-Length") or 0)
         if n > limit:
@@ -87,7 +87,7 @@ def _safe_extract(data: bytes, kind: str, dest: Path) -> None:
 
 
 def _read_package(label: str, root: Path, rep: Report, only_high: bool = False) -> None:
-    s = Scan(root).run()
+    s = Scan(root).run(show=False)
     for f in s.findings:
         if f.severity == LOW or (only_high and f.severity != HIGH):
             continue
@@ -110,9 +110,14 @@ def _check_integrity(data: bytes, integrity: str | None) -> bool:
 
 def _osv(rep: Report, pkgs: list[tuple[str, str, str]]) -> None:
     try:
-        hits = osv.query(pkgs)
+        with progress.Step(f"Checking {len(pkgs)} packages for known malware", detail="osv.dev") as p:
+            hits = osv.query(pkgs)
+            bad = sum(1 for h in hits if h.malicious)
+            p.done(f"{len(pkgs)} packages: " + (f"{bad} KNOWN MALWARE" if bad else "no known malware")
+                   + (f", {len(hits) - bad} with known bugs" if len(hits) - bad else ""))
     except Exception as e:
-        rep.notes.append(f"couldn't reach the OSV known-malware database ({e.__class__.__name__}); only the file checks ran")
+        why = str(e) if isinstance(e, RuntimeError) else f"couldn't reach it ({e.__class__.__name__})"
+        rep.notes.append(f"known-malware database (OSV) skipped: {why}; only the file checks ran")
         return
     for h in hits:
         if h.malicious:
@@ -145,14 +150,14 @@ def npm_before(project: Path | None, args: list[str], tool: str = "npm") -> Repo
         return rep
     pkgs = [a for a in args[1:] if not a.startswith("-")]
     global_ = "-g" in args or "--global" in args
-    tmp = Path(tempfile.mkdtemp(prefix="guardpost-npm-"))
+    tmp = Path(tempfile.mkdtemp(prefix="sentrix-npm-"))
     try:
         if project and not global_ and (project / "package.json").exists():
             for f in ("package.json", "package-lock.json", "npm-shrinkwrap.json", ".npmrc"):
                 if (project / f).exists():
                     shutil.copy(project / f, tmp / f)
         else:
-            (tmp / "package.json").write_text('{"name":"guardpost-check","version":"0.0.0"}')
+            (tmp / "package.json").write_text('{"name":"sentrix-check","version":"0.0.0"}')
         # local file: deps can't be resolved from the copy; resolve the rest
         try:
             pj = json.loads((tmp / "package.json").read_text())
@@ -164,46 +169,50 @@ def npm_before(project: Path | None, args: list[str], tool: str = "npm") -> Repo
             (tmp / "package.json").write_text(json.dumps(pj))
         except (ValueError, OSError):
             pass
-        print(ui.dim(f"guardpost: working out every package this install pulls in (nothing runs) ..."))
-        r = subprocess.run(["npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund",
-                            "--loglevel=error", *pkgs], cwd=tmp, capture_output=True, text=True, timeout=600)
-        if r.returncode != 0 or not (tmp / "package-lock.json").exists():
-            rep.skipped = "npm couldn't work out the package list: " + (r.stderr.strip().splitlines() or ["?"])[-1][:160]
-            return rep
-        tree = _npm_tree(json.loads((tmp / "package-lock.json").read_text()))
+        with progress.Step("Working out which packages this install pulls in", detail="npm, nothing runs") as st:
+            r = subprocess.run(["npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund",
+                                "--loglevel=error", *pkgs], cwd=tmp, capture_output=True, text=True, timeout=600)
+            if r.returncode != 0 or not (tmp / "package-lock.json").exists():
+                rep.skipped = "npm couldn't work out the package list: " + (r.stderr.strip().splitlines() or ["?"])[-1][:160]
+                st.done("Couldn't work out the package list")
+                return rep
+            tree = _npm_tree(json.loads((tmp / "package-lock.json").read_text()))
+            st.done(f"This install pulls in {len(tree)} packages")
         rep.packages = len(tree)
-        print(ui.dim(f"guardpost: looking up {len(tree)} packages in the known-malware database (OSV) ..."))
         _osv(rep, [("npm", p["name"], p["version"]) for p in tree])
         bad = {m[0] for m in rep.malicious}
         wanted = {re.sub(r"(?<=.)@[^/@]*$", "", p) for p in pkgs}
         to_read = [p for p in tree if (p["scripts"] or p["name"] in wanted) and f"{p['name']}@{p['version']}" not in bad]
         rep.install_scripts = [f"{p['name']}@{p['version']}" for p in tree if p["scripts"]]
-        if to_read:
-            print(ui.dim(f"guardpost: downloading and reading {min(len(to_read), MAX_PACKAGES_READ)} package(s) "
-                         "that run code on install or that you asked for ..."))
-        for p in to_read[:MAX_PACKAGES_READ]:
-            label = f"{p['name']}@{p['version']}"
-            if not p["resolved"] or not p["resolved"].startswith("https://"):
-                rep.notes.append(f"{label}: comes from {p['resolved'] or 'an unknown place'}, not downloaded")
-                continue
-            try:
-                data = _fetch(p["resolved"])
-            except Exception as e:
-                rep.notes.append(f"{label}: download failed ({e.__class__.__name__})")
-                continue
-            if data is None:
-                rep.notes.append(f"{label}: over 40 MB, not read")
-                continue
-            if not _check_integrity(data, p["integrity"]):
-                rep.findings.append((label, Finding(HIGH, "Download doesn't match the lockfile's checksum",
-                                                    "Someone may have swapped the package on the way.", label)))
-                continue
-            d = tmp / "read" / re.sub(r"[^\w.-]", "_", label)
-            try:
-                _safe_extract(data, "tar", d)
-            except Exception:
-                continue
-            _read_package(label, d, rep)
+        step = progress.Step("Reading packages that run code on install", total=min(len(to_read), MAX_PACKAGES_READ))
+        if not to_read:
+            step = progress.Step("No package runs code on install", quiet_done=True)
+        with step as st:
+            st.done(f"Read {min(len(to_read), MAX_PACKAGES_READ)} package(s) that run code on install")
+            for p in to_read[:MAX_PACKAGES_READ]:
+                label = f"{p['name']}@{p['version']}"
+                st.advance(detail=label)
+                if not p["resolved"] or not p["resolved"].startswith("https://"):
+                    rep.notes.append(f"{label}: comes from {p['resolved'] or 'an unknown place'}, not downloaded")
+                    continue
+                try:
+                    data = _fetch(p["resolved"])
+                except Exception as e:
+                    rep.notes.append(f"{label}: download failed ({e.__class__.__name__})")
+                    continue
+                if data is None:
+                    rep.notes.append(f"{label}: over 40 MB, not read")
+                    continue
+                if not _check_integrity(data, p["integrity"]):
+                    rep.findings.append((label, Finding(HIGH, "Download doesn't match the lockfile's checksum",
+                                                        "Someone may have swapped the package on the way.", label)))
+                    continue
+                d = tmp / "read" / re.sub(r"[^\w.-]", "_", label)
+                try:
+                    _safe_extract(data, "tar", d)
+                except Exception:
+                    continue
+                _read_package(label, d, rep)
         if len(to_read) > MAX_PACKAGES_READ:
             rep.notes.append(f"{len(to_read) - MAX_PACKAGES_READ} more packages with install scripts weren't read (limit)")
     except subprocess.TimeoutExpired:
@@ -233,14 +242,18 @@ def npm_after(project: Path, since: float) -> Report:
         except OSError:
             pass
     _osv(rep, [("npm", p["name"], p["version"]) for p in tree])
-    deadline = time.time() + AFTER_BUDGET
+    from . import config
+    deadline = time.time() + config.get("after_install_seconds")
     read = 0
-    for label, d in new_dirs:
-        if time.time() > deadline:
-            rep.notes.append(f"time limit: {len(new_dirs) - read} package folder(s) not read; run guardpost scan node_modules")
-            break
-        _read_package(label, d, rep, only_high=True)
-        read += 1
+    with progress.Step("Reading the packages that just landed", total=len(new_dirs)) as st:
+        for label, d in new_dirs:
+            if time.time() > deadline:
+                rep.notes.append(f"time limit: {len(new_dirs) - read} package folder(s) not read; run sentrix scan node_modules")
+                break
+            st.advance(detail=label)
+            _read_package(label, d, rep, only_high=True)
+            read += 1
+        st.done(f"Read {read} new or updated package(s)")
     rep.notes.append(f"{read} new or updated package folder(s) read")
     return rep
 
@@ -306,12 +319,14 @@ def pip_before(tool: str, args: list[str]) -> Report:
     if not py:
         rep.skipped = f"couldn't find the Python behind {tool}"
         return rep
-    tmp = Path(tempfile.mkdtemp(prefix="guardpost-pip-"))
+    tmp = Path(tempfile.mkdtemp(prefix="sentrix-pip-"))
+    st = None
     try:
-        print(ui.dim("guardpost: working out every package this install pulls in (wheels only, nothing runs) ..."))
         cmd = [py, "-m", "pip", "install", "--dry-run", "--quiet", "--ignore-installed", "--only-binary=:all:",
                "--report", str(tmp / "r.json"), *args[1:]]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        with progress.Step("Working out which packages this install pulls in", detail="pip, wheels only, nothing runs") as rs:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            rs.done("Worked out the package list")
         err = r.stderr
         if "externally-managed-environment" in err:
             rep.skipped = "this Python is managed by Ubuntu (pip will refuse anyway); use a venv"
@@ -335,11 +350,13 @@ def pip_before(tool: str, args: list[str]) -> Report:
         items = report.get("install", [])
         rep.packages = len(items)
         pk = [("pypi", it["metadata"]["name"], it["metadata"]["version"]) for it in items]
-        print(ui.dim(f"guardpost: looking up {len(pk)} packages in the known-malware database (OSV) ..."))
         _osv(rep, pk)
-        print(ui.dim(f"guardpost: downloading and reading the wheels (up to 40 MB each) ..."))
+        st = progress.Step("Downloading and reading the packages", total=min(len(items), MAX_PACKAGES_READ))
+        st.__enter__()
+        st.done(f"Read {min(len(items), MAX_PACKAGES_READ)} package(s)")
         for it in items[:MAX_PACKAGES_READ]:
             label = f"{it['metadata']['name']}@{it['metadata']['version']}"
+            st.advance(detail=label)
             info = it.get("download_info") or {}
             url = info.get("url", "")
             if not url.startswith("https://"):
@@ -367,6 +384,8 @@ def pip_before(tool: str, args: list[str]) -> Report:
     except subprocess.TimeoutExpired:
         rep.skipped = "pip took too long to work out the packages"
     finally:
+        if st is not None:
+            st.__exit__(None, None, None)
         shutil.rmtree(tmp, ignore_errors=True)
     return rep
 
@@ -385,8 +404,9 @@ def pip_after(tool: str, since: float) -> Report:
     py = _pip_python(tool)
     if not py:
         return rep
+    from . import config
     tmp_pk = []
-    deadline = time.time() + AFTER_BUDGET
+    deadline = time.time() + config.get("after_install_seconds")
     for site in _site_dirs(py):
         for di in site.glob("*.dist-info"):
             try:
@@ -437,7 +457,7 @@ SEV_ORDER = {"critical": 0, "high": 1, "moderate": 2, "medium": 2, "low": 3, "un
 def render(rep: Report, when: str) -> str:
     L = []
     if rep.skipped:
-        return ui.dim(f"guardpost ({when}): dependency check skipped: {rep.skipped}")
+        return ui.dim(f"sentrix ({when}): dependency check skipped: {rep.skipped}")
     for label, ids, summary in rep.malicious:
         L.append(ui.red(f" HIGH  KNOWN MALWARE: {label}") + ui.dim(f"  ({', '.join(ids[:3])})"))
         if summary:
@@ -472,5 +492,5 @@ def render(rep: Report, when: str) -> str:
     for n in rep.notes:
         L.append(ui.dim(f"        note: {n}"))
     head = (ui.red("DANGER") if rep.danger() else ui.yellow("REVIEW") if rep.vulns or rep.findings else ui.green("CLEAN"))
-    title = f"guardpost ({when}): {rep.packages} package(s) checked: {head}"
+    title = f"sentrix ({when}): {rep.packages} package(s) checked: {head}"
     return "\n".join([title] + L)

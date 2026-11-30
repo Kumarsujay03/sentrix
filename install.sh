@@ -1,22 +1,79 @@
 #!/usr/bin/env bash
-# guardpost installer. No root needed; everything goes in your home folder.
+# Sentrix installer. No root needed; everything goes in your home folder.
 #   ./install.sh            install, or update to this copy
-#   ./install.sh --update   used by `guardpost update` (no first-run output)
-# Remove with: guardpost uninstall  (or ./uninstall.sh)
+#   ./install.sh --update   used by `sentrix update` (no first-run output)
+# An install of Guardpost (the old name) is moved over: settings, reports,
+# threat feeds, the git hook and the timers.
+# Remove with: sentrix uninstall  (or ./uninstall.sh)
 set -euo pipefail
 src="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 mode="${1:-}"
 version="$(cat "$src/VERSION")"
-data="${XDG_DATA_HOME:-$HOME/.local/share}/guardpost"
-cfg="${XDG_CONFIG_HOME:-$HOME/.config}/guardpost"
-units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+xdata="${XDG_DATA_HOME:-$HOME/.local/share}"
+xcfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+xstate="${XDG_STATE_HOME:-$HOME/.local/state}"
+xcache="${XDG_CACHE_HOME:-$HOME/.cache}"
+data="$xdata/sentrix"
+cfg="$xcfg/sentrix"
+state="$xstate/sentrix"
+units="$xcfg/systemd/user"
+appid=io.github.kumarsujay03.Sentrix
 say() { [ "$mode" = "--update" ] || echo "$@"; }
+user_systemd() { command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; }
 
-command -v python3 >/dev/null || { echo "guardpost needs python3 (3.10 or newer)"; exit 1; }
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { echo "guardpost needs Python 3.10 or newer"; exit 1; }
-command -v git >/dev/null || { echo "guardpost needs git"; exit 1; }
+command -v python3 >/dev/null || { echo "sentrix needs python3 (3.10 or newer)"; exit 1; }
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { echo "sentrix needs Python 3.10 or newer"; exit 1; }
+command -v git >/dev/null || { echo "sentrix needs git"; exit 1; }
 
-say "== guardpost $version"
+say "== sentrix $version"
+
+# ---- Guardpost -> Sentrix: move an old install over (runs once)
+old_data="$xdata/guardpost"
+old_cfg="$xcfg/guardpost"
+old_state="$xstate/guardpost"
+if [ -e "$old_data" ] || [ -e "$old_cfg" ] || [ -e "$old_state" ] || [ -e "$units/guardpost-boot.service" ]; then
+    say "== moving Guardpost over to Sentrix (settings, reports, feeds, hook, timers)"
+    if user_systemd; then
+        # A running guardpost-update.service is left alone: it may be the old
+        # self-updater that started this script, and it ends by itself.
+        systemctl --user stop guardpost-sweep.timer guardpost-update.timer guardpost-boot.service >/dev/null 2>&1 || true
+        systemctl --user disable guardpost-boot.service guardpost-sweep.timer guardpost-update.timer >/dev/null 2>&1 || true
+    fi
+    for u in guardpost-boot.service guardpost-sweep.service guardpost-sweep.timer \
+             guardpost-update.service guardpost-update.timer; do
+        rm -f "$units/$u"
+    done
+    rm -rf "$units/guardpost-sweep.timer.d"
+    if user_systemd; then
+        systemctl --user daemon-reload || true
+        systemctl --user reset-failed 'guardpost-*' >/dev/null 2>&1 || true
+    fi
+    # settings (sentrix config renames guardpost.conf below), reports, feeds
+    if [ -d "$old_cfg" ] && [ ! -e "$cfg" ]; then mkdir -p "$xcfg"; mv "$old_cfg" "$cfg"; fi
+    if [ -d "$old_state" ] && [ ! -e "$state" ]; then mkdir -p "$xstate"; mv "$old_state" "$state"; fi
+    if [ -d "$old_data/feeds" ] && [ ! -e "$data/feeds" ]; then mkdir -p "$data"; mv "$old_data/feeds" "$data/feeds"; fi
+    if [ "$(git config --global --get init.templateDir || true)" = "$old_cfg/git-template" ]; then
+        git config --global init.templateDir "$cfg/git-template"
+    fi
+    # shell wrappers and the old command
+    rm -f "$HOME/.config/fish/conf.d/guardpost.fish"
+    for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+        [ -f "$rc" ] && sed -i '/# guardpost$/d' "$rc"
+    done
+    rm -f "$HOME/.local/bin/guardpost"
+    # Terminals that are open now still have the old wrappers, which call
+    # `guardpost`; this passes them on until the next login removes it.
+    mkdir -p "$HOME/.local/bin"
+    # shellcheck disable=SC2016  # $HOME is meant for the script, not expanded here
+    printf '#!/bin/sh\n# sentrix bridge: Guardpost is now Sentrix. Removed at the next login.\nexec "$HOME/.local/bin/sentrix" "$@"\n' \
+        > "$HOME/.local/bin/guardpost"
+    chmod +x "$HOME/.local/bin/guardpost"
+    # old program versions and caches (a leftover settings folder is kept)
+    rm -rf "$old_data" "$xcache/guardpost"
+    [ -d "$old_state" ] && say "   kept $old_state (a $state already existed)"
+    [ -d "$old_cfg" ] && say "   kept $old_cfg (a $cfg already existed)"
+fi
+
 # each version in its own folder; `current` points at the one in use
 app="$data/app/$version"
 if [ "$src" != "$app" ]; then
@@ -34,9 +91,9 @@ find "$data/app" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort -V | head
     [ "$old" = "$app" ] || rm -rf "$old"
 done
 
-say "== command: ~/.local/bin/guardpost"
+say "== command: ~/.local/bin/sentrix"
 mkdir -p "$HOME/.local/bin" "$cfg"
-ln -sfn "$cur/bin/guardpost" "$HOME/.local/bin/guardpost"
+ln -sfn "$cur/bin/sentrix" "$HOME/.local/bin/sentrix"
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) say "   add ~/.local/bin to your PATH" ;; esac
 
 say "== check every git clone (post-checkout hook in git's template folder)"
@@ -51,53 +108,86 @@ else
     fi
     ln -sfn "$cur/hooks/post-checkout" "$tmpl/hooks/post-checkout"
     git config --global init.templateDir "$tmpl"
-    say "   on for new clones (check older ones with: guardpost scan <folder>)"
+    say "   on for new clones (check older ones with: sentrix scan <folder>)"
 fi
 
 say "== check npm/pip/yarn/pnpm/bun/uv/cargo/make installs"
 if command -v fish >/dev/null; then
     mkdir -p "$HOME/.config/fish/conf.d"
-    ln -sfn "$cur/shell/guardpost.fish" "$HOME/.config/fish/conf.d/guardpost.fish"
+    ln -sfn "$cur/shell/sentrix.fish" "$HOME/.config/fish/conf.d/sentrix.fish"
     say "   fish: on"
 fi
-line="[ -f '$cur/shell/guardpost.bash' ] && . '$cur/shell/guardpost.bash'  # guardpost"
+line="[ -f '$cur/shell/sentrix.bash' ] && . '$cur/shell/sentrix.bash'  # sentrix"
 touch "$HOME/.bashrc"
-if grep -q "# guardpost$" "$HOME/.bashrc"; then
-    sed -i "/# guardpost\$/c\\$line" "$HOME/.bashrc"
+if grep -q "# sentrix$" "$HOME/.bashrc"; then
+    sed -i "/# sentrix\$/c\\$line" "$HOME/.bashrc"
 else
     printf '\n%s\n' "$line" >> "$HOME/.bashrc"
 fi
 say "   bash: on"
-if [ -f "$HOME/.zshrc" ] && ! grep -q "# guardpost$" "$HOME/.zshrc"; then
-    printf '\n%s\n' "[ -f '$cur/shell/guardpost.bash' ] && . '$cur/shell/guardpost.bash'  # guardpost" >> "$HOME/.zshrc"
+if [ -f "$HOME/.zshrc" ] && ! grep -q "# sentrix$" "$HOME/.zshrc"; then
+    printf '\n%s\n' "$line" >> "$HOME/.zshrc"
     say "   zsh: on"
 fi
 
-if [ ! -f "$cfg/config.json" ]; then
+# settings: create sentrix.conf (moving an old guardpost.conf or config.json
+# over), or add settings that are new in this version, commented out
+owner=""
+[ -f "$cfg/sentrix.conf" ] || [ -f "$cfg/guardpost.conf" ] ||
     owner="$(gh api user --jq .login 2>/dev/null || git config --global --get github.user || true)"
-    cat > "$cfg/config.json" <<EOF
-{
-  "quiet_hours": [3, 8],
-  "owners": [],
-  "trusted_owners": [${owner:+\"$owner\"}],
-  "auto_update": true
-}
+result="$(python3 -I "$cur/bin/sentrix" config --init --owner "$owner")"
+say "== settings: $cfg/sentrix.conf ($result; see them with: sentrix config)"
+
+# report window: a click on a notification starts it through D-Bus activation,
+# so nothing has to keep running to wait for the click
+say "== report window (opens when you click a Sentrix notification, or: sentrix report)"
+apps="$xdata/applications"
+dbus="$xdata/dbus-1/services"
+icons="$xdata/icons/hicolor/scalable/apps"
+mkdir -p "$apps" "$dbus" "$icons"
+cp "$cur/share/sentrix.svg" "$icons/$appid.svg"
+cat > "$apps/$appid.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Sentrix
+Comment=Security reports: login checks, weekly sweeps, clone and install checks
+Exec=$HOME/.local/bin/sentrix report
+Icon=$appid
+Terminal=false
+Categories=System;Security;
+Keywords=security;malware;audit;report;
+DBusActivatable=true
+StartupNotify=true
 EOF
-    say "== settings: $cfg/config.json"
+cat > "$dbus/$appid.service" <<EOF
+[D-BUS Service]
+Name=$appid
+Exec=$HOME/.local/bin/sentrix viewer --gapplication-service
+EOF
+command -v update-desktop-database >/dev/null && update-desktop-database -q "$apps" 2>/dev/null || true
+command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$xdata/icons/hicolor" 2>/dev/null || true
+if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v gdbus >/dev/null; then
+    # make the session bus read the new service file now, not at the next login
+    gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || true
+fi
+if ! python3 -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk' 2>/dev/null; then
+    say "   needs GTK 4 for Python: sudo apt install python3-gi gir1.2-gtk-4.0 (until then reports open as text)"
 fi
 
-if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+if user_systemd; then
     mkdir -p "$units"
-    for u in guardpost-boot.service guardpost-sweep.service guardpost-sweep.timer \
-             guardpost-update.service guardpost-update.timer; do
+    for u in sentrix-boot.service sentrix-sweep.service sentrix-sweep.timer \
+             sentrix-update.service sentrix-update.timer; do
         ln -sfn "$cur/system/$u" "$units/$u"
     done
     systemctl --user daemon-reload
-    systemctl --user enable guardpost-boot.service >/dev/null 2>&1 || true
-    systemctl --user enable --now guardpost-sweep.timer guardpost-update.timer >/dev/null 2>&1 || true
-    say "== timers: boot check at login, sweep weekly, updates daily"
+    systemctl --user enable sentrix-boot.service >/dev/null 2>&1 || true
+    systemctl --user enable --now sentrix-sweep.timer sentrix-update.timer >/dev/null 2>&1 || true
+    python3 -I "$cur/bin/sentrix" config --apply-schedule || true
+    say "== timers: login check at login, sweep weekly, updates daily (each runs, reports and exits)"
 else
-    say "== no systemd user session: run 'guardpost boot', 'guardpost sweep' and 'guardpost update' yourself"
+    say "== no systemd user session: run 'sentrix boot', 'sentrix sweep' and 'sentrix update' yourself"
 fi
 
 if [ "$mode" != "--update" ]; then
@@ -105,7 +195,7 @@ if [ "$mode" != "--update" ]; then
         command -v "$tool" >/dev/null || echo "   optional: install ${tool/clamscan/clamav} for its malware signatures (see README)"
     done
     echo "== first baseline"
-    "$HOME/.local/bin/guardpost" boot >/dev/null 2>&1 || true
-    "$HOME/.local/bin/guardpost" update --feeds-only --quiet || true
+    "$HOME/.local/bin/sentrix" boot >/dev/null 2>&1 || true
+    "$HOME/.local/bin/sentrix" update --feeds-only --quiet || true
     echo "   done. Open a new terminal so the install checks start."
 fi

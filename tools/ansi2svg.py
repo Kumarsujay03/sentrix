@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Turn coloured terminal output into an SVG "screenshot" for the README.
 
-    FORCE_COLOR=1 guardpost scan x | tools/ansi2svg.py "guardpost scan x" > docs/scan.svg
+    FORCE_COLOR=1 sentrix scan x | tools/ansi2svg.py "sentrix scan x" > docs/scan.svg
 """
 import html
 import re
@@ -32,7 +32,7 @@ def spans(line: str):
 
 
 def main():
-    title = sys.argv[1] if len(sys.argv) > 1 else "guardpost"
+    title = sys.argv[1] if len(sys.argv) > 1 else "sentrix"
     lines = [l.rstrip("\n") for l in sys.stdin][:60]
     lines = [l if len(re.sub(r"\033\[[0-9;]*m", "", l)) <= 104 else l[:104 + (len(l) - len(re.sub(r"\033\[[0-9;]*m", "", l)))] + "\033[0m…" for l in lines]
     width = int(max([len(re.sub(r"\033\[[0-9;]*m", "", l)) for l in lines] + [60]) * CW + 2 * PAD)
