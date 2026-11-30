@@ -2,8 +2,8 @@
 
 <p align="center">
 <a href="https://github.com/Kumarsujay03/sentrix/actions/workflows/ci.yml"><img src="https://github.com/Kumarsujay03/sentrix/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-<a href="https://github.com/Kumarsujay03/sentrix/releases/latest"><img src="https://img.shields.io/github/v/release/Kumarsujay03/sentrix?color=22d3ee" alt="release"></a>
-<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22d3ee" alt="MIT"></a>
+<a href="https://github.com/Kumarsujay03/sentrix/releases/latest"><img src="https://img.shields.io/github/v/release/Kumarsujay03/sentrix?color=82b497" alt="release"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-82b497" alt="MIT"></a>
 </p>
 
 **Sentrix** is a defence layer for a Linux laptop. It's aimed at developers, who
@@ -11,6 +11,13 @@ run code from strangers every day: repos you clone, packages you install, script
 fake "job interview" tasks. It needs no root and only the Python standard library, and
 it keeps its threat data up to date by itself. Every check runs, saves its report and
 exits; nothing stays running in the background.
+
+```bash
+curl -fsSL https://github.com/Kumarsujay03/sentrix/releases/latest/download/get-sentrix.sh | sh
+```
+
+One step, no root, updates itself. Details and other ways to install: [Install](#install).
+Free and open source under the [MIT license](LICENSE).
 
 *Sentrix was called Guardpost until 2.0. Installed copies move themselves over (see
 [Coming from Guardpost](#coming-from-guardpost)).*
@@ -156,19 +163,37 @@ of RAM). Without that service, ClamAV runs in the weekly sweep and in `sentrix s
 
 ## Install
 
-Linux with Python 3.10+ and git. Every check runs on any distribution; the system
-update and `dpkg --verify` checks need a Debian-based one. Timers need a systemd
-user session (standard on desktop Linux).
+**One step** (Linux, no root, about a minute):
 
 ```bash
-git clone https://github.com/Kumarsujay03/sentrix
-cd sentrix
-./install.sh
+curl -fsSL https://github.com/Kumarsujay03/sentrix/releases/latest/download/get-sentrix.sh | sh
 ```
 
-Or download `sentrix-<version>.tar.gz` from the
-[latest release](https://github.com/Kumarsujay03/sentrix/releases/latest), check it
-against the `.sha256`, unpack it and run `./install.sh`. Open a new terminal afterwards.
+It downloads the latest release, checks its SHA-256, installs Sentrix in your home
+folder, switches on the clone and install checks, the login check and the weekly
+sweep, and from then on **updates itself** every day. Open a new terminal afterwards.
+
+Prefer to read a script before running it? It's short:
+
+```bash
+curl -fsSLO https://github.com/Kumarsujay03/sentrix/releases/latest/download/get-sentrix.sh
+less get-sentrix.sh
+sh get-sentrix.sh
+```
+
+**Needs:** Python 3.10+, git, curl or wget. Every check runs on any distribution;
+the system-update and `dpkg --verify` checks need a Debian-based one, and the
+timers need a systemd user session (standard on desktop Linux). For the report
+window: GTK 4 for Python (`sudo apt install python3-gi gir1.2-gtk-4.0`, already there
+on GNOME). Optional extra malware signatures: [YARA and ClamAV](#yara-and-clamav-do-you-need-them).
+
+**Other ways:**
+
+- From the [latest release](https://github.com/Kumarsujay03/sentrix/releases/latest):
+  download `sentrix-<version>.tar.gz` and its `.sha256`, check it
+  (`sha256sum -c sentrix-<version>.tar.gz.sha256`), unpack it and run `./install.sh`.
+- From source: `git clone https://github.com/Kumarsujay03/sentrix && cd sentrix && ./install.sh`
+  (installs that checkout; it still updates itself from releases).
 
 Everything goes in your home folder:
 
@@ -282,6 +307,7 @@ a branch, and open a pull request. Before you open it, run the tests:
 ```bash
 python3 -I tests/test_scanner.py   # unit tests
 bash tests/check-migration.sh      # Guardpost 1.0.0 -> this version, in a throwaway HOME
+bash tests/check-get.sh            # the one-step installer, in a throwaway HOME
 ```
 
 - New detection patterns go in `sentrix/rules.json`, with a test in

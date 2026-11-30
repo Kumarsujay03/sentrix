@@ -15,6 +15,10 @@ that was planned for 1.1.0 (it was never published on its own).
   and program are removed. Terminals that were open during the update keep
   working through a small `guardpost` command that the next login removes.
   `GUARDPOST_OFF=1` still works.
+- Install in one step: `curl -fsSL
+  https://github.com/Kumarsujay03/sentrix/releases/latest/download/get-sentrix.sh | sh`.
+  `get-sentrix.sh` ships with every release; it checks the archive's SHA-256
+  before installing, and Sentrix keeps itself updated from then on.
 - Every release now carries `guardpost-<version>.tar.gz` too, which is what
   Guardpost 1.x's updater looks for (`tools/make-archives.sh` builds both).
 - The login check runs, saves its report, sends the notification and exits.

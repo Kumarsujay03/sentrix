@@ -32,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck install.sh uninstall.sh hooks/post-checkout shell/sentrix.bash tools/*.sh tests/*.sh
+        run: shellcheck get-sentrix.sh install.sh uninstall.sh hooks/post-checkout shell/sentrix.bash tools/*.sh tests/*.sh
       - name: fish syntax
         run: sudo apt-get install -y -qq fish >/dev/null && fish -n shell/sentrix.fish
       - name: VERSION and CHANGELOG agree
@@ -68,3 +68,11 @@ jobs:
           fetch-depth: 0
       - name: Guardpost 1.0.0 updates itself to this version and moves over
         run: timeout 600 bash tests/check-migration.sh
+
+  get:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: One-step installer (get-sentrix.sh) installs a release and refuses a bad checksum
+        run: timeout 600 bash tests/check-get.sh
