@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import osv, progress, ui
-from .scanner import HIGH, LOW, MEDIUM, Finding, Scan
+from .scanner import known_pth, HIGH, LOW, MEDIUM, Finding, Scan
 
 MAX_DOWNLOAD = 40 * 1024 * 1024
 MAX_PACKAGES_READ = 40
@@ -275,7 +275,7 @@ def _pip_python(tool: str) -> str | None:
 def _scan_wheel_pth(root: Path, label: str, rep: Report) -> None:
     for pth in root.glob("*.pth"):
         for line in pth.read_text(errors="replace").splitlines():
-            if line.strip().startswith(("import ", "import\t")):
+            if line.strip().startswith(("import ", "import\t")) and not known_pth(pth.name, line):
                 rep.findings.append((label, Finding(HIGH, "Runs code every time Python starts (.pth file)",
                                                     "A .pth file with an import line runs on every Python start, "
                                                     "even when you never use this package.", pth.name, 0, line[:140])))
@@ -438,7 +438,7 @@ def pip_after(tool: str, since: float) -> Report:
                     _read_package(label, p, rep, only_high=True)
                 elif p.suffix == ".pth":
                     for l in p.read_text(errors="replace").splitlines():
-                        if l.strip().startswith("import "):
+                        if l.strip().startswith("import ") and not known_pth(p.name, l):
                             rep.findings.append((label, Finding(HIGH, "Runs code every time Python starts (.pth file)",
                                                                 "Installed a .pth file with an import line.", str(p), 0, l[:140])))
                             break

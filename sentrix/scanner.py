@@ -122,6 +122,30 @@ def _snip(s: str, n: int = 140) -> str:
     return s if len(s) <= n else s[:n] + " ..."
 
 
+# .pth files that every Python install has: setuptools' distutils shim, the
+# namespace-package and editable-install lines pip writes, virtualenv's hook.
+# Matched on name AND exact content, so a lookalike with other code still counts.
+KNOWN_PTH = [
+    (re.compile(r"^distutils-precedence\.pth$"),
+     re.compile(r"^import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os\.environ\.get\(var, 'local'\) == 'local'; "
+                r"enabled and __import__\('_distutils_hack'\)\.add_shim\(\); *$")),
+    (re.compile(r"-nspkg\.pth$"),
+     re.compile(r"^import sys, types, os;(has_mfs = sys\.version_info > \(3, 5\);)?p = os\.path\.join\("
+                r"sys\._getframe\(1\)\.f_locals\['sitedir'\], \*\('[\w.]+',?( '[\w.]+',?)*\)\);")),
+    (re.compile(r"^__editable__\.[\w.-]+\.pth$"), re.compile(r"^import __editable___[\w]+_finder; __editable___[\w]+_finder\.install\(")),
+    (re.compile(r"^_virtualenv\.pth$"), re.compile(r"^import _virtualenv\s*$")),
+]
+
+
+def known_pth(name: str, line: str) -> bool:
+    """A standard .pth line (see KNOWN_PTH), not someone's code."""
+    return any(n.search(name) and c.match(line.strip()) for n, c in KNOWN_PTH)
+
+
+# setuptools ships its own Windows launchers (built from its source)
+KNOWN_PROGRAMS = re.compile(r"(^|/)setuptools/(cli|gui)(-32|-64|-arm64)?\.exe$")
+
+
 class Scan:
     def __init__(self, root: Path):
         self.root = root.resolve()
@@ -197,6 +221,8 @@ class Scan:
         ext = p.suffix.lower()
         kind = _program_kind(head)
         rel = _rel(self.root, p)
+        if kind and KNOWN_PROGRAMS.search(rel):
+            return
         if kind:
             if ext in DATA_EXT or ext == "":
                 if ext:
@@ -229,7 +255,7 @@ class Scan:
             return
         if ext == ".pth":
             for i, line in enumerate(text.splitlines(), 1):
-                if line.strip().startswith(("import ", "import\t")):
+                if line.strip().startswith(("import ", "import\t")) and not known_pth(p.name, line):
                     self.add(HIGH, "Runs code every time Python starts (.pth file)",
                              "If this gets installed, the import line runs on every Python start.", p, i, line)
                     break

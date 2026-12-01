@@ -145,13 +145,32 @@ apps="$xdata/applications"
 dbus="$xdata/dbus-1/services"
 icons="$xdata/icons/hicolor/scalable/apps"
 mkdir -p "$apps" "$dbus" "$icons"
-cp "$cur/share/sentrix.svg" "$icons/$appid.svg"
-cat > "$apps/$appid.desktop" <<EOF
+# Only write a file when its content changes, and only then refresh the caches
+# and the session bus. Rewriting the .desktop file and icon cache of an open
+# app makes GNOME Shell rebuild its dock, and GNOME 50 can crash doing that
+# (it ended the session during an update), so an update that changes nothing
+# here touches nothing here.
+put() {  # put FILE: stdin becomes FILE if different; returns 0 if it changed
+    local tmp
+    tmp="$(mktemp)"
+    cat > "$tmp"
+    if [ -f "$1" ] && cmp -s "$tmp" "$1"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mv "$tmp" "$1"
+    chmod 644 "$1"
+    return 0
+}
+desktop_changed=0
+bus_changed=0
+put "$icons/$appid.svg" < "$cur/share/sentrix.svg" && desktop_changed=1
+put "$apps/$appid.desktop" <<EOF && desktop_changed=1
 [Desktop Entry]
 Type=Application
 Name=Sentrix
-Comment=Security reports: login checks, weekly sweeps, clone and install checks
-Exec=$HOME/.local/bin/sentrix report
+Comment=Scan for malware, see clone and install checks, login checks and reports
+Exec=$HOME/.local/bin/sentrix app
 Icon=$appid
 Terminal=false
 Categories=System;Security;
@@ -159,18 +178,20 @@ Keywords=security;malware;audit;report;
 DBusActivatable=true
 StartupNotify=true
 EOF
-cat > "$dbus/$appid.service" <<EOF
+put "$dbus/$appid.service" <<EOF && bus_changed=1
 [D-BUS Service]
 Name=$appid
 Exec=$HOME/.local/bin/sentrix viewer --gapplication-service
 EOF
-if command -v update-desktop-database >/dev/null; then
-    update-desktop-database -q "$apps" 2>/dev/null || true
+if [ "$desktop_changed" = 1 ]; then
+    if command -v update-desktop-database >/dev/null; then
+        update-desktop-database -q "$apps" 2>/dev/null || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null; then
+        gtk-update-icon-cache -q -t "$xdata/icons/hicolor" 2>/dev/null || true
+    fi
 fi
-if command -v gtk-update-icon-cache >/dev/null; then
-    gtk-update-icon-cache -q -t "$xdata/icons/hicolor" 2>/dev/null || true
-fi
-if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v gdbus >/dev/null; then
+if [ "$bus_changed" = 1 ] && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v gdbus >/dev/null; then
     # make the session bus read the new service file now, not at the next login
     gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
         --method org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || true
@@ -181,11 +202,21 @@ fi
 
 if user_systemd; then
     mkdir -p "$units"
+    units_changed=0
     for u in sentrix-boot.service sentrix-sweep.service sentrix-sweep.timer \
              sentrix-update.service sentrix-update.timer; do
-        ln -sfn "$cur/system/$u" "$units/$u"
+        if [ "$(readlink "$units/$u" 2>/dev/null)" != "$cur/system/$u" ]; then
+            ln -sfn "$cur/system/$u" "$units/$u"
+            units_changed=1
+        elif [ "$(systemctl --user show -p NeedDaemonReload --value "$u" 2>/dev/null)" = yes ]; then
+            units_changed=1  # same link, but this version changed the unit file
+        fi
     done
-    systemctl --user daemon-reload
+    # the links point through `current`, so a new version needs no reload
+    # unless a link is new
+    if [ "$units_changed" = 1 ]; then
+        systemctl --user daemon-reload
+    fi
     systemctl --user enable sentrix-boot.service >/dev/null 2>&1 || true
     systemctl --user enable --now sentrix-sweep.timer sentrix-update.timer >/dev/null 2>&1 || true
     python3 -I "$cur/bin/sentrix" config --apply-schedule || true

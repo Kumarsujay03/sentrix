@@ -1,5 +1,45 @@
 # Changelog
 
+## 2.1.0
+
+- **The Sentrix app** (`sentrix app`, or Sentrix in the app grid): Overview with
+  your protection status, Quick scan / Full scan / Scan a folder buttons,
+  threat data with Update now, the last scan and what's switched on; Activity,
+  every clone, install, login check and scan in plain words with a Safe /
+  Unsafe / All clear verdict, grouped by day; reports that lead with the answer
+  and fold away the details; Settings for every setting, Check for updates,
+  Run login check now and Uninstall.
+- Scans run from the app with a live radar animation, each step ticking off,
+  what's being checked right now, and Cancel. They run at low CPU and disk
+  priority.
+- **Full scan** now means everything: ClamAV on every file on every mounted
+  drive, YARA on your home and system folders and mounted drives, and every
+  program running in memory with the libraries it loaded (programs whose file
+  was deleted or that run from memory with no file are pointed out). With
+  admin access (`sentrix sweep --deep --admin`, or the box in the app) it asks
+  for your fingerprint or password through polkit, so root-only files and every
+  process are checked too.
+- **Self-healing fix** (`sentrix fix`, or Fix now in the app): each project is
+  backed up, updated with `npm audit fix`, and checked with its own build and
+  test scripts; bugs a parent package pins are forced to the fixed version with
+  npm overrides (all at once, then one by one if that breaks something);
+  "Also allow major versions" raises direct dependencies one at a time. Any
+  change that breaks the project is undone, and `sentrix fix --undo` (or Undo
+  this fix) puts back everything the last fix changed. Projects without a
+  package-lock.json (bun, yarn, pnpm) get one, so npm can fix them; before,
+  Fix quietly did nothing there. Python environments are checked with
+  `pip check` and rolled back on conflicts. Tested on copies of real projects:
+  16 of 22 bugs fixed with the builds still passing (0 before).
+- Full scan reads every file that no Ubuntu package checksum vouches for
+  (`dpkg --verify` covers the rest), USB and other drives under /run/media
+  included; after the first one, only files new or changed since the last
+  whole-disk scan are read, with a complete rescan every 30 days.
+- Updates no longer rewrite the app-grid entry, icon cache or D-Bus files when
+  nothing changed in them: rewriting them while Sentrix was open could crash
+  GNOME Shell 50 and end the session.
+- The login check no longer shows as a failed unit when it finds something.
+- `sentrix scan --yes`, `SENTRIX_PROGRESS_JSON=1` (progress as JSON lines).
+
 ## 2.0.0
 
 Guardpost is now **Sentrix**. This release also includes everything below

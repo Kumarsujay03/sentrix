@@ -63,9 +63,11 @@ def do_scan(root: Path, label: str | None = None, slow_ok: bool = False, kind: s
     cp.with_suffix(".txt").write_text(ui.strip(text) + "\n")
     v = s.verdict()
     c = s.counts()
-    summary = {"danger": f"DANGER: {c[HIGH]} high, {c[MEDIUM]} warn in {label or root.name}",
-               "review": f"REVIEW: {c[MEDIUM]} warning(s) in {label or root.name}",
-               "clean": f"Looks clean: {label or root.name}"}[v]
+    summary = {"danger": f"{c[HIGH]} serious problem{'s' if c[HIGH] != 1 else ''} found. Don't install, build or open it "
+                         "in VS Code until you've read them.",
+               "review": f"Nothing clearly malicious, but {c[MEDIUM]} warning{'s' if c[MEDIUM] != 1 else ''} to read "
+                         "before installing.",
+               "clean": f"No signs of malware in {s.files} files."}[v]
     rep = report.build(kind, text, SCAN_VERDICT[v], summary, target=str(label or root))
     rep["title"] = f"{report.KIND_TITLE.get(kind, 'Scan')}: {label or root.name}"
     return s, took, report.save(rep)
@@ -161,8 +163,8 @@ def cmd_boot(a) -> int:
         # desktop to settle, so it's seen (--delay counts from the start)
         time.sleep(max(0.0, a.delay - (time.time() - started)))
         bootaudit.notify(summary, alerts, path)
-    else:
-        print(ui.out(text))
+        return 0  # from the timer: findings go in the report, not a "failed" unit
+    print(ui.out(text))
     return 1 if alerts else 0
 
 
@@ -219,7 +221,7 @@ def cmd_scan(a) -> int:
                         f"{'home folder' if root != Path('/') else 'system'}.") + "\n" +
               ui.dim("   For everything on the laptop use: sentrix sweep\n"
                      "   To check one project: sentrix scan ~/path/to/project"))
-        if not ask("Scan it anyway? It can take several minutes. [y/N] "):
+        if not a.yes and not ask("Scan it anyway? It can take several minutes. [y/N] "):
             return 0
     s, took, path = do_scan(root, slow_ok=not a.after_clone, kind="clone" if a.after_clone else "scan")
     if a.json:
@@ -471,6 +473,11 @@ def cmd_config(a) -> int:
 
 def cmd_fix(a) -> int:
     from . import fix
+    if a.undo:
+        from . import autofix
+        for line in autofix.undo_last(lambda t: print(f"   {t}", flush=True)):
+            print("   " + line)
+        return 0
     pkgs = fix.find()
     if not pkgs:
         print(ui.green("Nothing to fix: no installed package has a known security bug."))
@@ -478,44 +485,89 @@ def cmd_fix(a) -> int:
     actions = fix.plan(pkgs, force=a.force)
     from . import progress
     with progress.Step("Checking which ones an update can fix") as st:
-        actions, waiting = fix.split_waiting(actions)
-        st.done(f"{len(waiting)} waiting on a fix upstream" if waiting else "Every one can be updated")
+        _, waiting = fix.split_waiting(actions)
+        st.done(f"{len(waiting)} held back by a parent package (Sentrix will try npm overrides)" if waiting
+                else "Every one can be updated")
     print(ui.h1(f"{len(pkgs)} package(s) with known security bugs") +
           ui.dim("  (bugs attackers can use, not malware)"))
     fix.show(pkgs, actions)
     if waiting:
-        print(ui.h2("Waiting on upstream (no update can fix these yet)"))
+        print(ui.h2("Held back by a parent package (no normal update reaches the fix)"))
         for place, p, by in waiting:
             print(f"   {ui.bold(p['name'])} {p['version']} in {place}" +
-                  ui.dim(f"  comes through {by}; fixed in {p.get('fixed', '?')}, which nothing allows yet"))
-        print(ui.dim("   Nothing to do now. The weekly sweep will tell you when an update arrives."))
+                  ui.dim(f"  comes through {by}; fixed in {p.get('fixed', '?')}"))
+        print(ui.dim("   Sentrix forces the fixed version with an npm override, checks the project still builds "
+                     "and passes its tests, and undoes it if not."))
     if not actions:
         print(ui.green("\nNothing sentrix can update right now."))
         return 0
     if a.list:
         print(ui.dim("\nRun sentrix fix (without --list) to fix them."))
         return 0
-    print(ui.dim("\nEach update goes through sentrix's install check first. The tests of a project can "
-                 "break when a package updates, so run them afterwards."))
+    print(ui.dim("\nEach project is backed up first (~/.local/state/sentrix/fix-backups), and after every change "
+                 "Sentrix runs its build and tests; a change that breaks them is undone."))
     if a.force:
         print(ui.yellow("--force: npm may move packages to a new major version, which can change how they work "
                         "and break a project. Run its tests afterwards."))
     if not a.yes and not ask(f"Run these {len(actions)} fix(es)? Type y and press Enter [y/N] "):
         print(ui.yellow("Nothing changed: the fixes only run when you answer y."))
         return 0
-    for line in fix.run(actions, ask):
-        print("   " + line)
-    fixed, now = fix.recheck(pkgs)
+    import contextlib
+    import io
+
+    class Tee(io.TextIOBase):
+        """Print as usual and keep a copy for the saved report."""
+        def __init__(self, out):
+            self.out, self.buf = out, []
+
+        def write(self, s):
+            self.out.write(s)
+            self.out.flush()
+            self.buf.append(s)
+            return len(s)
+
+        def flush(self):
+            self.out.flush()
+
+    tee = Tee(sys.stdout)
+    with contextlib.redirect_stdout(tee):
+        results = fix.run(actions, ask)
+        for line in results:
+            print("   " + line)
+        fixed, now = fix.recheck(pkgs)
+    log = [l for l in ui.strip("".join(tee.buf)).splitlines() if l.strip()]
     print(ui.green(f"\nFixed {fixed} of {len(pkgs)}.") + ("" if now else ui.green(" Nothing left to fix.")))
+    blocks = fix.leftovers(now) if now else []
     if now:
         print(ui.yellow(f"Still open ({len(now)}):"))
-        for block in fix.leftovers(now):
+        for block in blocks:
             print("   " + block)
-        if any(p["ecosystem"] == "npm" and p.get("fixed") for g in actions if g["kind"] == "npm"
-               for p in g["pkgs"]) and not a.force:
-            print(ui.dim("\n   To do the major-version updates too: sentrix fix --force\n"
-                         "   Then run each project's tests (npm test); if something breaks, git checkout package.json "
-                         "package-lock.json && npm install undoes it."))
+    with ui.colored():
+        body = [ui.h1(f"Fix  {time.strftime('%a %d %b %H:%M')}"),
+                ui.dim("Major versions allowed" if a.force else "Safe updates and overrides only"),
+                ui.h2("What was done")]
+        body += [f"   {ui.green(l) if l.endswith(': done') or ': done;' in l else l}" for l in results]
+        if blocks:
+            body.append(ui.h2("Still open"))
+            for b in blocks:
+                first, _, rest = b.partition("\n")
+                body.append(ui.yellow(f"   {first}"))
+                if rest.strip():
+                    body.append(ui.dim(f"      {rest.strip()}"))
+        body.append(ui.h2("Step by step"))
+        body += [ui.dim(f"   {l.strip()}") for l in log if not l.strip().startswith("[")][:400]
+        body.append(ui.h2("Verdict"))
+        body.append((ui.green if not now else ui.yellow)(f"   Fixed {fixed} of {len(pkgs)}." +
+                                                         (f" {len(now)} still open." if now else " Nothing left to fix.")))
+    verdict = "clear" if not now else "review" if fixed else "alert"
+    report.save(report.build("fix", "\n".join(body), verdict,
+                             f"Fixed {fixed} of {len(pkgs)}" + (f"; {len(now)} still open" if now else "; nothing left"),
+                             [], [b.split("\n")[0] for b in blocks]))
+    if now and not a.force and any(p["ecosystem"] == "npm" and p.get("fixed") for g in actions if g["kind"] == "npm"
+                                   for p in g["pkgs"]):
+            print(ui.dim("\n   To try the major-version updates too: sentrix fix --force (or tick the box in the app).\n"
+                         "   Every change is checked against the project's build and tests and undone if it breaks;\n"
+                         "   the original files are in ~/.local/state/sentrix/fix-backups."))
     return 0 if not now else 1
 
 
@@ -588,6 +640,14 @@ def cmd_report(a) -> int:
     return viewer.main(["sentrix-viewer", str(path)])
 
 
+def _open_app() -> int:
+    if not report.can_show_window():
+        print("The Sentrix app needs a desktop and GTK 4 for Python (sudo apt install python3-gi gir1.2-gtk-4.0).")
+        return 1
+    from . import viewer
+    return viewer.main(["sentrix-app", "--home"])
+
+
 def cmd_viewer(a) -> int:
     from . import viewer
     return viewer.main(["sentrix-viewer", *a.args])
@@ -609,7 +669,8 @@ def cmd_sweep(a) -> int:
         feeds.update(verbose=not a.notify)
     if not a.notify:
         print(ui.dim("sentrix: sweeping the system (a few minutes; nothing is changed) ..."))
-    text, alerts, summary, path = sweep.sweep(a.only.split(",") if a.only else None)
+    text, alerts, summary, path = sweep.sweep(a.only.split(",") if a.only else None, deep=a.deep or a.admin,
+                                              admin=a.admin)
     if a.notify:
         if alerts or config.get("notify_all_clear"):
             title = "Sentrix sweep: problems found" if alerts else "Sentrix sweep: no malware"
@@ -752,6 +813,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--all", action="store_true", help="also show low-level notes")
     s.add_argument("--json", action="store_true")
     s.add_argument("--after-clone", action="store_true", help=argparse.SUPPRESS)
+    s.add_argument("--yes", action="store_true", help=argparse.SUPPRESS)
     s.set_defaults(fn=cmd_scan)
 
     g = sub.add_parser("guard", help=argparse.SUPPRESS)
@@ -776,6 +838,7 @@ def main(argv: list[str] | None = None) -> int:
     fx = sub.add_parser("fix", help="show installed packages with known security bugs and update them")
     fx.add_argument("--list", action="store_true", help="only show them and the commands, change nothing")
     fx.add_argument("--yes", action="store_true", help="don't ask before running the fixes")
+    fx.add_argument("--undo", action="store_true", help="put back what the last fix changed (from its backup)")
     fx.add_argument("--force", action="store_true",
                     help="also do npm updates that need a new major version (can break a project)")
     fx.set_defaults(fn=cmd_fix)
@@ -785,6 +848,9 @@ def main(argv: list[str] | None = None) -> int:
     ro.add_argument("--last", action="store_true", help="the newest report (the default)")
     ro.add_argument("--text", action="store_true", help="print it in the terminal instead")
     ro.set_defaults(fn=cmd_report)
+
+    ap = sub.add_parser("app", help="open the Sentrix app: status, scans, activity and reports")
+    ap.set_defaults(fn=lambda a: _open_app())
 
     vw = sub.add_parser("viewer", help=argparse.SUPPRESS)
     vw.add_argument("args", nargs=argparse.REMAINDER)
@@ -806,6 +872,21 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--last", action="store_true", help="show the last sweep report")
     w.add_argument("--update", action="store_true", help="refresh the threat feeds first")
     w.add_argument("--only", help="comma list: updates,packages,network,processes,startup,integrity,files")
+    w.add_argument("--deep", action="store_true",
+                   help="full scan: ClamAV on every file on every drive, YARA on home and system folders, "
+                        "and every program running in memory (can take an hour)")
+    w.add_argument("--admin", action="store_true",
+                   help="with --deep: ask for your password (pkexec) so files and processes only root can read are "
+                        "checked too")
+
+    rs = sub.add_parser("rootscan", help=argparse.SUPPRESS)
+    rs.add_argument("--home", required=True)
+    rs.add_argument("--rules")
+    rs.add_argument("--skip")
+    rs.add_argument("--clamav", action="store_true")
+    rs.add_argument("--yara", action="store_true")
+    rs.add_argument("--since", type=float)
+    rs.set_defaults(fn=lambda a: sweep.root_scan(a.home, a.rules, a.skip, a.clamav, a.yara, a.since))
     w.add_argument("--notify", action="store_true", help=argparse.SUPPRESS)
     w.set_defaults(fn=cmd_sweep)
 

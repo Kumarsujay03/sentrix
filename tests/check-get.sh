@@ -11,6 +11,11 @@ trap 'rm -rf "$work"' EXIT
 export HOME="$work/home"
 mkdir -p "$HOME"
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+# point systemctl --user and the session bus at nothing, so the real user
+# manager is never reached (systemd may fall back to /run/user/$UID otherwise)
+mkdir -p "$work/run"
+chmod 700 "$work/run"
+export XDG_RUNTIME_DIR="$work/run" DBUS_SESSION_BUS_ADDRESS="unix:path=$work/run/no-bus"
 export PATH="$HOME/.local/bin:$PATH" SENTRIX_NO_PROGRESS=1
 v="$(cat "$here/VERSION")"
 bash "$here/tools/make-archives.sh" "$work/dl" >/dev/null

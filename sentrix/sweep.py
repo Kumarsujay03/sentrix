@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -42,8 +43,341 @@ def _run(cmd: list[str], timeout: int = 120) -> str:
         return ""
 
 
+# never walked in a whole-system scan: virtual filesystems (they aren't files
+# on a disk), snap images (read-only, signed by the store) and the signature
+# databases themselves
+DEEP_SKIP = [r"^/(proc|sys|dev|run(?!/media)|snap|var/lib/snapd/snaps|var/lib/clamav|lost\+found)(/|$)"]
+DEEP_YARA = ["~", "/tmp", "/var/tmp", "/dev/shm", "/opt", "/usr/local", "/etc", "/srv", "/media", "/mnt",
+             "/run/media"]
+
+
+_DPKG_CHANGED: set[str] | None = None
+
+
+def dpkg_changed() -> set[str]:
+    """Package files whose checksum no longer matches (dpkg --verify), once per run."""
+    global _DPKG_CHANGED
+    if _DPKG_CHANGED is None:
+        out = _run(["dpkg", "--verify"], 1800) if shutil.which("dpkg") else ""
+        _DPKG_CHANGED = {m.group(1) for l in out.splitlines() if (m := re.match(r"^\S{9}\s+c?\s*(/\S.*)$", l))}
+    return _DPKG_CHANGED
+
+
+DEEP_STATE = "deep-scan.json"   # in STATE: when the last complete whole-disk scan ran
+FULL_RESCAN_DAYS = 30
+
+
+def deep_since() -> float | None:
+    """Start time of the last whole-disk ClamAV pass, if a complete rescan isn't due."""
+    try:
+        d = json.loads((STATE / DEEP_STATE).read_text())
+    except (OSError, ValueError):
+        return None
+    if time.time() - d.get("complete", 0) > FULL_RESCAN_DAYS * 86400:
+        return None
+    return d.get("last")
+
+
+def deep_mark(started: float, complete: bool) -> None:
+    try:
+        d = json.loads((STATE / DEEP_STATE).read_text())
+    except (OSError, ValueError):
+        d = {}
+    d["last"] = started
+    if complete:
+        d["complete"] = started
+    STATE.mkdir(parents=True, exist_ok=True)
+    (STATE / DEEP_STATE).write_text(json.dumps(d))
+
+
+def deep_file_list(skip: list[str], progress, since: float | None = None) -> tuple[Path, int, int]:
+    """Every file on every mounted drive, minus Ubuntu package files whose
+    checksum dpkg confirms unchanged (they are byte for byte what the package
+    shipped; dpkg --verify checks them). Returns (list file, files listed,
+    files verified by checksum instead)."""
+    owned: set[str] = set()
+    if shutil.which("dpkg"):
+        progress("checking installed system files against their package checksums (dpkg --verify)")
+        changed = dpkg_changed()
+        for lst in glob.glob("/var/lib/dpkg/info/*.list"):
+            try:
+                with open(lst, errors="replace") as f:
+                    owned.update(l.rstrip("\n") for l in f)
+            except OSError:
+                pass
+        owned -= changed
+    skip_re = re.compile("|".join(skip))
+    fd, name = tempfile.mkstemp(prefix="sentrix-files-", suffix=".txt")
+    listed = verified = 0
+    last = 0.0
+    with os.fdopen(fd, "w") as out:
+        stack = ["/"]
+        while stack:
+            d = stack.pop()
+            try:
+                it = os.scandir(d)
+            except OSError:
+                continue
+            with it:
+                for e in it:
+                    path = e.path
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            if not skip_re.search(path):
+                                stack.append(path)
+                        elif e.is_file(follow_symlinks=False):
+                            if path in owned:
+                                verified += 1
+                            elif since is not None and max((st := e.stat(follow_symlinks=False)).st_ctime,
+                                                           st.st_mtime) < since:
+                                continue  # unchanged since the last whole-disk scan
+                            else:
+                                out.write(path + "\n")
+                                listed += 1
+                    except OSError:
+                        continue
+            now = time.time()
+            if now - last > 0.5:
+                last = now
+                progress(f"listing files: {listed:,} to scan, {verified:,} system files verified by checksum")
+    owned.clear()
+    return Path(name), listed, verified
+
+
+def clamav_everything(cs: str, skip: list[str], progress, since: float | None = None) -> dict:
+    """ClamAV over every file on every mounted drive that a package checksum
+    doesn't already vouch for (only new or changed ones when `since` is given),
+    read line by line so the progress shows each file."""
+    listfile, listed, verified = deep_file_list(skip, progress, since)
+    cmd = [cs, "--no-summary", f"--file-list={listfile}"]
+    progress(f"ClamAV: loading signatures (about 15 s), then {listed:,} files")
+    drives = [l.split()[0] for l in _run(["findmnt", "-rno", "TARGET,FSTYPE"], 10).splitlines()
+              if len(l.split()) == 2 and l.split()[1] in ("ext4", "ext3", "ext2", "btrfs", "xfs", "vfat", "exfat",
+                                                           "ntfs", "ntfs3", "fuseblk", "f2fs", "zfs")]
+    out = {"n": 0, "denied": 0, "found": [], "drives": drives, "root": os.geteuid() == 0, "listed": listed,
+           "verified": verified, "since": since, "finished": False}
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    except OSError:
+        listfile.unlink(missing_ok=True)
+        return out
+    last = 0.0
+    try:
+        for line in p.stdout:
+            line = line.rstrip("\n")
+            if line.endswith(" FOUND"):
+                out["n"] += 1
+                out["found"].append(line)
+            elif line.endswith((": OK", ": Empty file")):
+                out["n"] += 1
+            elif "Access denied" in line or "Permission denied" in line or "Can't open" in line:
+                out["denied"] += 1
+            else:
+                continue
+            now = time.time()
+            if now - last > 0.25:
+                last = now
+                progress(f"ClamAV {out['n']:,} of {listed:,}: {line.rsplit(': ', 1)[0][-140:]}", out["n"])
+        p.wait()
+        # 0 clean, 1 found, 2 some files couldn't be read: all mean it got to the end;
+        # a negative code means it was killed (cancelled)
+        out["finished"] = p.returncode is not None and p.returncode >= 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+        listfile.unlink(missing_ok=True)
+    return out
+
+
+def scan_memory(cs: str | None, rules: list[str], progress) -> dict:
+    """Every running program's file and the libraries it has loaded, with
+    ClamAV and YARA. As root this covers every process."""
+    paths: set[str] = set()
+    out = {"procs": 0, "hidden": 0, "deleted": [], "memfd": [], "hits": [], "files": 0, "root": os.geteuid() == 0}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            out["hidden"] += 1
+            continue
+        out["procs"] += 1
+        try:
+            name = Path(f"/proc/{pid}/comm").read_text().strip() or pid
+        except OSError:
+            name = pid
+        if exe.startswith("/memfd:"):
+            out["memfd"].append(f"{name} (pid {pid})")
+            paths.add(f"/proc/{pid}/exe")
+        elif exe.endswith(" (deleted)"):
+            out["deleted"].append(f"{name} (pid {pid}): {exe[:-10]}")
+            paths.add(f"/proc/{pid}/exe")
+        else:
+            paths.add(exe)
+        try:
+            with open(f"/proc/{pid}/maps") as f:
+                for l in f:
+                    parts = l.split(None, 5)
+                    if len(parts) == 6 and "x" in parts[1] and parts[5].startswith("/"):
+                        m = parts[5].strip()
+                        if not m.endswith(" (deleted)") and not m.startswith("/dev/"):
+                            paths.add(m)
+        except OSError:
+            pass
+        progress(f"in memory: {name}")
+    files = sorted(p for p in paths if p.startswith("/proc/") or os.path.isfile(p))
+    out["files"] = len(files)
+    fd, name = tempfile.mkstemp(prefix="sentrix-mem-", suffix=".txt")
+    os.close(fd)
+    listfile = Path(name)
+    try:
+        listfile.write_text("\n".join(files) + "\n")
+        if cs:
+            progress(f"ClamAV: {len(files)} programs and libraries in memory")
+            res = _run([cs, "--infected", "--no-summary", f"--file-list={listfile}"], 3600)
+            out["hits"] += [f"ClamAV: {l}" for l in res.splitlines() if l.endswith("FOUND")]
+        for chunk in range(0, len(rules), 200):
+            progress(f"YARA: {len(files)} programs and libraries in memory")
+            res = _run(["yara", "-w", "-f", "-N", "--scan-list", *rules[chunk:chunk + 200], str(listfile)], 1800)
+            out["hits"] += [f"YARA: {l.strip()}" for l in res.splitlines() if l.strip()]
+    finally:
+        listfile.unlink(missing_ok=True)
+    return out
+
+
+def yara_folders(rules: list[str], targets: list[str], timeout: int, progress) -> list[str]:
+    hits: set[str] = set()
+    for chunk in range(0, len(rules), 200):
+        progress(f"YARA: {len(rules)} rule files on " + ", ".join(targets))
+        out = _run(["yara", "-r", "-w", "-f", "-N", *rules[chunk:chunk + 200], *targets], timeout)
+        hits |= {l.strip() for l in out.splitlines() if l.strip()}
+    return sorted(hits)
+
+
+def root_scan(home: str, rules_dir: str | None, skip_dir: str | None, use_clamav: bool, use_yara: bool,
+              since: float | None = None) -> int:
+    """`sentrix rootscan`, run as root through pkexec by a full scan: the parts
+    that need to read everything. Writes nothing; results go to stdout as JSON
+    lines for the scan that started it."""
+    if os.geteuid() != 0:
+        print(json.dumps({"ev": "error", "text": "rootscan must run as root"}), flush=True)
+        return 1
+    import signal
+    import threading
+    try:
+        os.setpgrp()  # clamscan and yara run in this group, so they stop with it
+    except OSError:
+        pass
+    parent = os.getppid()
+
+    def watchdog():
+        # the scan that started this was cancelled or closed: stop everything
+        while True:
+            time.sleep(2)
+            if os.getppid() != parent:
+                os.killpg(0, signal.SIGKILL)
+
+    threading.Thread(target=watchdog, daemon=True).start()
+    try:
+        os.nice(10)
+        subprocess.run(["ionice", "-c", "3", "-p", str(os.getpid())], capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    cs = shutil.which("clamscan") if use_clamav else None
+    rules = sorted(str(p) for p in Path(rules_dir).glob("*.yar")) if rules_dir and use_yara and shutil.which("yara") else []
+
+    def emit(ev, **kw):
+        try:
+            print(json.dumps({"ev": ev, **kw}), flush=True)
+        except (BrokenPipeError, OSError):
+            os.killpg(0, signal.SIGKILL)
+
+    def prog(phase):
+        return lambda text, count=None: emit("detail", phase=phase, text=text, count=count)
+
+    emit("start")
+    emit("result", phase="memory", data=scan_memory(cs, rules, prog("memory")))
+    skip = DEEP_SKIP + (["^" + re.escape(skip_dir)] if skip_dir else [])
+    emit("result", phase="clamav", data=clamav_everything(cs, skip, prog("clamav"), since) if cs else None)
+    targets = [t.replace("~", home, 1) if t.startswith("~") else t for t in DEEP_YARA]
+    emit("result", phase="yara", data={"hits": yara_folders(rules, [t for t in targets if os.path.isdir(t)], 7200,
+                                                            prog("yara")) if rules else []})
+    emit("end")
+    return 0
+
+
+class RootHelper:
+    """The root half of a full scan with admin access: started once (one
+    password prompt) and read in the background while the other steps run."""
+
+    def __init__(self, rules_dir: Path | None, use_clamav: bool, use_yara: bool):
+        import sys
+        import threading
+        self.results: dict[str, dict | None] = {}
+        self.detail: dict[str, tuple[str, int | None]] = {}
+        self.ok = False
+        self.failed = ""
+        self.thread = None
+        self.started = time.time()
+        bin_ = Path(__file__).resolve().parent.parent / "bin" / "sentrix"
+        since = deep_since()
+        cmd = ["pkexec", sys.executable, "-I", str(bin_), "rootscan", "--home", str(HOME),
+               *(["--since", str(since)] if since else []),
+               *(["--rules", str(rules_dir)] if rules_dir else []), "--skip", str(feeds.DIR),
+               *(["--clamav"] if use_clamav else []), *(["--yara"] if use_yara else [])]
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError as e:
+            self.proc, self.failed = None, f"admin access unavailable ({e})"
+            return
+        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.thread.start()
+
+    def _read(self):
+        for line in self.proc.stdout:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get("ev") == "start":
+                self.ok = True
+            elif e.get("ev") == "detail":
+                self.detail[e["phase"]] = (e.get("text", ""), e.get("count"))
+            elif e.get("ev") == "result":
+                self.results[e["phase"]] = e.get("data")
+        self.proc.wait()
+        if not self.ok:
+            self.failed = ("admin access was declined, so files and processes only root can read were skipped"
+                           if self.proc.returncode in (126, 127) else
+                           f"the admin part of the scan stopped (exit {self.proc.returncode})")
+
+    def wait(self, phase: str, step) -> dict | None:
+        """The root result for one phase, or None (then the step runs without root)."""
+        if not self.proc:
+            return None
+        while phase not in self.results and self.proc.poll() is None:
+            text, count = self.detail.get(phase, ("waiting for the admin part of the scan…", None))
+            if step:
+                if count is not None:
+                    step.count = count
+                step.update(detail=text)
+            time.sleep(0.25)
+        if self.thread:
+            self.thread.join(1)
+        return self.results.get(phase)
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+
+
 class Sweep:
-    def __init__(self):
+    def __init__(self, deep: bool = False, admin: bool = False):
+        self.admin = admin            # run the parts that need root through pkexec (asks for the password)
+        self.deep = deep              # full scan: every file on every drive, and what's in memory
+        self.root: RootHelper | None = None
+        self.root_note = ""
         self.alerts: list[str] = []   # things to act on now
         self.warns: list[str] = []    # worth a look
         self.L: list[str] = []
@@ -360,7 +694,9 @@ class Sweep:
             self.line(ui.dim("skipped: needs dpkg (Debian-based systems)"))
             return
         self.detail("comparing every system file with its package (dpkg --verify, takes a while)")
-        out = _run(["dpkg", "--verify"], 900)
+        out = _run(["dpkg", "--verify"], 1800)
+        global _DPKG_CHANGED
+        _DPKG_CHANGED = {m.group(1) for l in out.splitlines() if (m := re.match(r"^\S{9}\s+c?\s*(/\S.*)$", l))}
         changed = []
         for l in out.splitlines():
             m = re.match(r"^(\S{9})\s+(c?)\s*(/\S.*)$", l)
@@ -426,6 +762,8 @@ class Sweep:
             self.warns.append(f"{len(elves)} program file(s) in temp folders.")
         targets = [str(HOME / "Downloads"), "/tmp", "/var/tmp", "/dev/shm", str(HOME / ".local/bin"),
                    str(HOME / ".config/autostart")]
+        if self.deep:
+            targets = [os.path.expanduser(t) for t in DEEP_YARA]
         from . import config
         targets += [os.path.expanduser(str(p)) for p in config.get("sweep_folders")]
         targets = list(dict.fromkeys(t for t in targets if os.path.isdir(t)))
@@ -434,11 +772,10 @@ class Sweep:
             self.line(ui.dim("YARA: off (use_yara in sentrix.conf)"))
         elif shutil.which("yara") and ydir:
             rules = sorted(str(p) for p in ydir.glob("*.yar"))
-            hits = set()
-            self.detail(f"YARA: {len(rules)} rule files on {len(targets)} folders")
-            for chunk in range(0, len(rules), 200):
-                out = _run(["yara", "-r", "-w", "-f", "-N", *rules[chunk:chunk + 200], *targets], 900)
-                hits |= {l.strip() for l in out.splitlines() if l.strip()}
+            root = self.root.wait("yara", self.step) if self.root and self.deep else None
+            hits = set(root["hits"]) if root else set(
+                yara_folders(rules, targets, 7200 if self.deep else 900,
+                             lambda t, c=None: self.detail(t.replace(str(HOME), "~"))))
             for h in sorted(hits)[:20]:
                 self.line(ui.red(f"YARA: {h}"))
             if hits:
@@ -450,6 +787,8 @@ class Sweep:
         cs = (shutil.which("clamdscan") or shutil.which("clamscan")) if config.get("use_clamav") else None
         if not config.get("use_clamav"):
             self.line(ui.dim("ClamAV: off (use_clamav in sentrix.conf)"))
+        elif cs and self.deep:
+            self._clamav_everything(cs)
         elif cs:
             self.detail("ClamAV: loading signatures, then scanning " + ", ".join(t.replace(str(HOME), "~") for t in targets))
             out = _run([cs, "--infected", "--no-summary", *(["-r"] if cs.endswith("clamscan") else ["--fdpass", "-m"]), *targets], 3600)
@@ -463,17 +802,102 @@ class Sweep:
         else:
             self.line(ui.dim("ClamAV: not installed (sudo apt install clamav)"))
 
+    def _clamav_everything(self, cs: str) -> None:
+        """ClamAV over every file on every mounted drive (as root when admin
+        access was given, so nothing is skipped)."""
+        started = time.time()
+        res = self.root.wait("clamav", self.step) if self.root else None
+        if res is None:
+            if self.root_note:
+                self.line(ui.yellow(self.root_note))
+            res = clamav_everything(cs, DEEP_SKIP + ["^" + re.escape(str(feeds.DIR))], self._progress, deep_since())
+        if res.get("finished"):
+            deep_mark(self.root.started if self.root else started, complete=res.get("since") is None)
+        if res.get("since"):
+            when = dt.datetime.fromtimestamp(res["since"]).strftime("%a %d %b %H:%M")
+            self.line(ui.dim(f"Only files new or changed since the last whole-disk scan ({when}) were read; every "
+                             f"file is read again every {FULL_RESCAN_DAYS} days so new signatures reach old files too"))
+        for f in res["found"][:30]:
+            self.line(ui.red(f"ClamAV: {f}"))
+        where = ", ".join(res["drives"]) or "/"
+        who = " (with admin access)" if res.get("root") else ""
+        if res["found"]:
+            self.alerts.append(f"ClamAV found {len(res['found'])} infected file(s) on this laptop.")
+        else:
+            self.line(ui.green(f"ClamAV: {res['n']:,} files on every drive, nothing found{who}") + ui.dim(f"  (drives: {where})"))
+        if res.get("verified"):
+            self.line(ui.dim(f"{res['verified']:,} Ubuntu package files skipped by ClamAV: their checksums match what the "
+                             "package shipped (dpkg --verify), so they are the original files"))
+        if res["denied"]:
+            self.line(ui.dim(f"ClamAV: {res['denied']:,} files only root can read were skipped "
+                             "(give admin access in the Sentrix app's Full scan to check them too)"))
+
+    def _progress(self, text: str, count: int | None = None) -> None:
+        if self.step:
+            if count is not None:
+                self.step.count = count
+            self.step.update(detail=text)
+
+    def memory(self):
+        """Every running program's file and every library it has loaded, scanned
+        with ClamAV and YARA. Programs whose file was deleted after they started,
+        or that run straight from memory (memfd), are pointed out."""
+        self.section("Programs running in memory")
+        from . import config
+        res = self.root.wait("memory", self.step) if self.root else None
+        if res is None:
+            if self.root_note:
+                self.line(ui.yellow(self.root_note))
+            ydir = feeds.yara_dir()
+            res = scan_memory(shutil.which("clamscan") if config.get("use_clamav") else None,
+                              sorted(str(p) for p in ydir.glob("*.yar")) if ydir and shutil.which("yara")
+                              and config.get("use_yara") else [], self._progress)
+        hits = res["hits"]
+        for h in hits[:20]:
+            self.line(ui.red(h))
+        if hits:
+            self.alerts.append(f"Malware signatures matched {len(hits)} program(s) or librar(ies) running in memory.")
+        for m in res["memfd"]:
+            self.line(ui.yellow(f"runs straight from memory, with no file on disk: {m}"))
+        if res["memfd"]:
+            self.warns.append(f"{len(res['memfd'])} program(s) run from memory with no file on disk (a fileless-malware "
+                              "trick, also used by a few sandboxes). Check you know them.")
+        for d in res["deleted"][:10]:
+            self.line(ui.dim(f"file deleted since it started (usually an update; restart it): {d}"))
+        if not hits:
+            who = ", every process (with admin access)" if res.get("root") else ""
+            self.line(ui.green(f"{res['procs']} running programs, {res['files']} programs and libraries in memory: "
+                               f"nothing found{who}")
+                      + ui.dim(f"  ({res['hidden']} system processes only root can read were skipped)" if res["hidden"] else ""))
+
     # ------------------------------------------------------------- run
     def run(self, parts: list[str] | None = None) -> tuple[str, list[str], str]:
         t0 = time.time()
         age = feeds.age_days()
         steps = [("updates", self.os_packages), ("packages", self.language_packages), ("network", self.network),
-                 ("processes", self.processes), ("startup", self.startup), ("integrity", self.integrity),
-                 ("files", self.files)]
+                 ("processes", self.processes), *([("memory", self.memory)] if self.deep else []),
+                 ("startup", self.startup), ("integrity", self.integrity), ("files", self.files)]
         labels = {"updates": "System updates", "packages": "Installed pip/npm/cargo packages",
                   "network": "Network connections", "processes": "Running programs", "startup": "Start-up places",
-                  "integrity": "System files and kernel modules", "files": "YARA and ClamAV file scan"}
+                  "integrity": "System files and kernel modules",
+                  "memory": "Programs running in memory",
+                  "files": "Every file on every drive (ClamAV, YARA)" if self.deep else "YARA and ClamAV file scan"}
         todo = [(n, fn) for n, fn in steps if not parts or n in parts]
+        if self.deep and self.admin and any(n in ("memory", "files") for n, _ in todo):
+            from . import config
+            self.root = RootHelper(feeds.yara_dir(), config.get("use_clamav"), config.get("use_yara"))
+            # wait for the password prompt's answer before the other steps start
+            with progress.Step("Asking for admin access") as st:
+                while self.root.proc and not self.root.ok and self.root.proc.poll() is None:
+                    time.sleep(0.2)
+                if self.root.thread and not self.root.ok:
+                    self.root.thread.join(1)
+                if self.root.ok:
+                    st.done("Admin access given: root-only files and processes are checked too")
+                else:
+                    self.root_note = self.root.failed or "admin access wasn't available"
+                    st.fail("Admin access declined: " + self.root_note)
+                    self.root = None
         for i, (name, fn) in enumerate(todo, 1):
             a0, w0 = len(self.alerts), len(self.warns)
             with progress.Step(f"[{i}/{len(todo)}] {labels[name]}") as st:
@@ -501,16 +925,19 @@ class Sweep:
         return text, self.alerts, summary
 
 
-def sweep(parts=None, save=True):
+def sweep(parts=None, save=True, deep=False, admin=False):
     """(text with ui colours, alerts, summary, saved report)"""
     from . import report
     with ui.colored():
-        sw = Sweep()
+        sw = Sweep(deep=deep, admin=admin)
         text, alerts, summary = sw.run(parts)
     path = None
     if save:
         verdict = "alert" if alerts else "review" if sw.warns else "clear"
-        path = report.save(report.build("sweep", text, verdict, summary, alerts, list(dict.fromkeys(sw.warns))))
+        scope = ("full" if deep else "quick" if parts and "files" not in parts and "integrity" not in parts else
+                 "standard" if not parts else "custom")
+        path = report.save(report.build("sweep", text, verdict, summary, alerts, list(dict.fromkeys(sw.warns)),
+                                        scope=scope, parts=parts or []))
     return text, alerts, summary, path
 
 

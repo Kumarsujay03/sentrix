@@ -9,19 +9,33 @@ one short line says what it did and how long it took.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
 import threading
 import time
 
-ENABLED = sys.stderr.isatty() and not os.environ.get("SENTRIX_NO_PROGRESS") and os.environ.get("TERM") != "dumb"
+# SENTRIX_PROGRESS_JSON=1: one JSON object per line on stderr instead of the
+# terminal line, for the Sentrix app's scan screen
+JSON = bool(os.environ.get("SENTRIX_PROGRESS_JSON"))
+ENABLED = (not JSON and sys.stderr.isatty() and not os.environ.get("SENTRIX_NO_PROGRESS")
+           and os.environ.get("TERM") != "dumb")
 COLOR = ENABLED and "NO_COLOR" not in os.environ
 # braille spinner and block bar, built from code points so the source stays ASCII
 SPIN = [chr(c) for c in (0x280B, 0x2819, 0x2839, 0x2838, 0x283C, 0x2834, 0x2826, 0x2827, 0x2807, 0x280F)]
 FULL, EMPTY, TICK, CROSS, ELLIPSIS = chr(0x2588), chr(0x2591), chr(0x2713), chr(0x2717), chr(0x2026)
 _lock = threading.Lock()
 _active: list["Step"] = []
+
+
+def _emit(ev: str, **kw) -> None:
+    with _lock:
+        try:
+            sys.stderr.write(json.dumps({"ev": ev, **kw}) + "\n")
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
 
 
 def _c(code: str, s: str) -> str:
@@ -47,12 +61,20 @@ class Step:
         self.t0 = time.time()
         self._stop = threading.Event()
         self._thread = None
+        self._sent = 0.0
+
+    def _json(self, force: bool = False) -> None:
+        now = time.time()
+        if JSON and (force or now - self._sent > 0.15):
+            self._sent = now
+            _emit("update", label=self.label, detail=str(self.detail)[:200], count=self.count, total=self.total)
 
     # ------------------------------------------------------------ api
     def advance(self, n: int = 1, detail: str | None = None) -> None:
         self.count += n
         if detail is not None:
             self.detail = detail
+        self._json()
 
     def update(self, detail: str | None = None, total: int | None = None, label: str | None = None) -> None:
         if detail is not None:
@@ -61,6 +83,7 @@ class Step:
             self.total = total
         if label is not None:
             self.label = label
+        self._json()
 
     def done(self, text: str) -> None:
         """What to print when the step ends (e.g. "Read 96 packages")."""
@@ -107,6 +130,8 @@ class Step:
             frame += 1
 
     def __enter__(self) -> "Step":
+        if JSON:
+            _emit("start", label=self.label, total=self.total, detail=str(self.detail)[:200])
         if ENABLED:
             with _lock:
                 if _active:  # a step inside another: clear the outer one's line
@@ -117,6 +142,9 @@ class Step:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        if JSON:
+            _emit("done", label=self.label, text=self.done_text or self.label, failed=self.failed or exc_type is not None,
+                  secs=round(time.time() - self.t0, 1))
         if not ENABLED:
             return
         self._stop.set()
@@ -135,7 +163,9 @@ class Step:
 
 def note(text: str) -> None:
     """A short line between steps (only in a terminal)."""
-    if ENABLED:
+    if JSON:
+        _emit("note", text=text)
+    elif ENABLED:
         with _lock:
             sys.stderr.write("\r\033[2K" + _c("2", text) + "\n")
             sys.stderr.flush()

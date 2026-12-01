@@ -188,6 +188,16 @@ class Settings(unittest.TestCase):
         self.assertEqual(c.get("after_install_seconds"), 60)  # wrong kind: default
         self.assertTrue(any("after_install_seconds" in p for p in c.problems()))
 
+    def test_app_changes_one_setting(self):
+        c = self.config
+        c.init("me")
+        c.set_value("auto_update", False)
+        c.set_value("quiet_hours", [1, 6])
+        self.assertEqual((c.get("auto_update"), c.get("quiet_hours")), (False, [1, 6]))
+        c.set_value("auto_update", True)  # back to the default: commented out again
+        self.assertNotIn("auto_update", c.read_file()[0])
+        self.assertIn("# auto_update = true", c.FILE.read_text())
+
     def test_migrates_json_and_adds_new_settings(self):
         c = self.config
         c.OLD_JSON.write_text(json.dumps({"quiet_hours": [1, 6], "owners": [], "trusted_owners": ["me"]}))
@@ -292,6 +302,87 @@ class ViewerStart(unittest.TestCase):
                 if hasattr(sentrix, "viewer"):
                     del sentrix.viewer
         self.assertEqual(seen, [["sentrix-viewer", "--gapplication-service"]])
+
+
+class KnownPth(unittest.TestCase):
+    def test_standard_pth_files_pass_and_lookalikes_dont(self):
+        from sentrix.scanner import known_pth
+        shim = ("import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os.environ.get(var, 'local') == 'local'; "
+                "enabled and __import__('_distutils_hack').add_shim(); ")
+        self.assertTrue(known_pth("distutils-precedence.pth", shim))
+        self.assertFalse(known_pth("distutils-precedence.pth", shim + J(["imp", "ort sock", "et"])))
+        self.assertFalse(known_pth("other.pth", shim))
+        self.assertTrue(known_pth("__editable__.mypkg-1.0.pth",
+                                  "import __editable___mypkg_1_0_finder; __editable___mypkg_1_0_finder.install('/x')"))
+        self.assertFalse(known_pth("evil.pth", J(["import ", "os; os.sys", "tem('id')"])))
+
+
+class AutoFix(unittest.TestCase):
+    def test_fixed_version_prefers_same_major(self):
+        from sentrix.autofix import choose_fixed
+        self.assertEqual(choose_fixed("11.1.0", "13.0.7, 14.0.2"), "13.0.7")
+        self.assertEqual(choose_fixed("10.2.6", "10.2.7, 11.0.1"), "10.2.7")
+        self.assertEqual(choose_fixed("5.1.0", "6.0.6, 7.0.5"), "6.0.6")
+        self.assertIsNone(choose_fixed("2.0.0", ""))
+        self.assertIsNone(choose_fixed("3.0.0", "2.9.9"))
+
+    def test_rollback_restores_package_json(self):
+        import tempfile, json
+        from sentrix import autofix
+        d = Path(tempfile.mkdtemp(prefix="gp-fix-"))
+        (d / "package.json").write_text(json.dumps({"name": "x", "version": "1.0.0"}))
+        old_backups = autofix.BACKUPS
+        autofix.BACKUPS = d / "backups"
+        try:
+            proj = autofix.NpmProject(d, lambda t: None)
+            proj.save()
+            proj.set_overrides({"glob": "^13.0.7"})
+            self.assertIn("overrides", json.loads((d / "package.json").read_text()))
+            orig_run = autofix._run
+            autofix._run = lambda *a, **k: (0, "")  # no npm in the test
+            try:
+                proj.restore("test")
+            finally:
+                autofix._run = orig_run
+            self.assertNotIn("overrides", json.loads((d / "package.json").read_text()))
+        finally:
+            autofix.BACKUPS = old_backups
+
+
+class DeepIncremental(unittest.TestCase):
+    def test_incremental_schedule(self):
+        import tempfile, time
+        from sentrix import sweep
+        old = sweep.STATE
+        sweep.STATE = Path(tempfile.mkdtemp(prefix="gp-deep-"))
+        try:
+            self.assertIsNone(sweep.deep_since())          # never scanned: everything
+            t = time.time()
+            sweep.deep_mark(t, complete=True)
+            self.assertEqual(sweep.deep_since(), t)        # then only what changed since
+            sweep.deep_mark(t - 40 * 86400, complete=True)
+            self.assertIsNone(sweep.deep_since())          # a month later: everything again
+        finally:
+            sweep.STATE = old
+
+    def test_rootscan_refuses_without_root(self):
+        import io, contextlib, os
+        from sentrix import sweep
+        if os.geteuid() == 0:
+            self.skipTest("running as root")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(sweep.root_scan("/tmp", None, None, False, False), 1)
+        self.assertIn("must run as root", out.getvalue())
+
+    def test_scan_titles(self):
+        try:
+            from sentrix import viewer
+        except (ImportError, ValueError):
+            self.skipTest("no GTK 4")
+        self.assertEqual(viewer.nice_title({"kind": "sweep", "scope": "full"}), "Full system scan")
+        self.assertEqual(viewer.nice_title({"kind": "clone", "target": "/home/x/repo"}), "Cloned repo")
+        self.assertEqual(viewer.verdict_words("clone", "alert"), "Unsafe")
 
 
 class BootEvents(unittest.TestCase):

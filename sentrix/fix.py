@@ -112,6 +112,14 @@ def run(actions: list[dict], ask) -> list[str]:
         if g["kind"] == "npm" and not (Path(g["cwd"]) / "package.json").exists():
             results.append(f"{label}: skipped, the project has no package.json any more")
             continue
+        if g["kind"] == "npm":
+            # back up, update, prove it still builds/tests, override what a parent
+            # pins, roll back whatever broke it (autofix.py)
+            from . import autofix
+            proj = autofix.NpmProject(Path(g["cwd"]), lambda t: print(f"   {t}", flush=True))
+            for line in proj.fix(g["pkgs"], "--force" in g["cmd"]):
+                results.append(f"{label}: {line.split(': ', 1)[1] if ': ' in line else line}")
+            continue
         if not shutil.which(g["cmd"][0]) and not os.path.exists(g["cmd"][0]):
             results.append(f"{label}: skipped, {g['cmd'][0]} isn't installed")
             continue
@@ -123,6 +131,15 @@ def run(actions: list[dict], ask) -> list[str]:
                 if not ask(ui.red(f"{g['place']}: the update itself looks dangerous. Install anyway? [y/N] ")):
                     results.append(f"{label}: stopped, the new versions failed sentrix's check")
                     continue
+        if g["kind"] == "pip":
+            from . import autofix
+            start = time.time()
+            line = autofix.fix_pip_env(g["cmd"][0], g["specs"], g["place"], lambda t: print(f"   {t}", flush=True))
+            after = deps.pip_after(g["cmd"][0], start)
+            if after.danger():
+                print(deps.render(after, "after fix"))
+            results.append(f"{label}: {line.split(': ', 1)[1]}")
+            continue
         start = time.time()
         with progress.Step(f"Fixing {g['place']}", detail=" ".join(g["cmd"][:4])) as st:
             r = subprocess.run(g["cmd"], cwd=g["cwd"], capture_output=True, text=True, timeout=1800)
@@ -241,8 +258,28 @@ def recheck(before: list[dict]) -> tuple[int, list[dict]]:
     return fixed, now
 
 
+def root_cause(project: str, name: str, version: str) -> tuple[str, str] | None:
+    """(the package the project itself lists that brings name@version in, a note
+    if that package looks abandoned: no release in two years)."""
+    chain = _chain(project, name, version)
+    if len(chain) < 2:
+        return None
+    top = chain[0][0]
+    note = ""
+    modified = _npm_view(top, "time.modified")
+    if isinstance(modified, str):
+        try:
+            import datetime as dt
+            when = dt.datetime.fromisoformat(modified.replace("Z", "+00:00"))
+            if (dt.datetime.now(dt.timezone.utc) - when).days > 730:
+                note = f"no release since {when:%B %Y}, so it looks abandoned"
+        except ValueError:
+            pass
+    return top, note
+
+
 def leftovers(now: list[dict]) -> list[str]:
-    """What's still open, one short block per project."""
+    """What's still open and why, one short block per project (or per cause)."""
     by_place: dict[str, list[dict]] = {}
     for p in now:
         for w in p["where"]:
@@ -250,18 +287,34 @@ def leftovers(now: list[dict]) -> list[str]:
             by_place.setdefault(place, []).append(p)
     out = []
     for place, ps in by_place.items():
+        if ps[0]["ecosystem"] == "npm":
+            # bugs that all come from one abandoned package the project uses: name it
+            from_dead: dict[tuple[str, str], list[str]] = {}
+            for p in ps:
+                rc = root_cause(place, p["name"], p["version"])
+                if rc and rc[1]:
+                    from_dead.setdefault(rc, []).append(p["name"])
+            for (top, note), pnames in sorted(from_dead.items(), key=lambda kv: -len(kv[1])):
+                uniq = sorted(set(pnames))
+                out.append(f"{place}: {', '.join(uniq)}\n      these come from {top} ({note}). No update reaches "
+                           f"them; the fix is to replace or remove {top} in this project. That's a code change, "
+                           f"so Sentrix leaves it to you")
+                ps = [p for p in ps if p["name"] not in uniq]
+            if not ps:
+                continue
         names = ", ".join(f"{p['name']} {p['version']}" for p in ps)
         if all(not p.get("fixed") for p in ps):
             why = "no fixed version has been released yet; the weekly sweep will tell you when there is"
         elif ps[0]["ecosystem"] == "npm":
             holders = sorted({b for p in ps if (b := blocked(place, p["name"], p["version"], p.get("fixed", "")))})
-            if holders and len(holders) >= 1 and all(blocked(place, p["name"], p["version"], p.get("fixed", "")) for p in ps):
-                why = (f"waiting on upstream: they come through {'; '.join(holders)}, and no released version "
-                       f"of it allows the fixed one yet. Nothing to do now; the weekly sweep tells you when that changes")
+            if holders and all(blocked(place, p["name"], p["version"], p.get("fixed", "")) for p in ps):
+                why = (f"they come through {'; '.join(holders)}, and forcing the fixed version broke the project's "
+                       f"build or tests, so it was left as it was")
             else:
-                why = "these need a major-version update, which can break the project: sentrix fix --force"
+                why = ("these need a new major version, and with it the project's build or tests failed, so Sentrix "
+                       "kept the old one (or tick 'Also allow major versions' if you haven't)")
         else:
-            why = "update these by hand; pip couldn't move them (another package holds them back)"
+            why = "pip couldn't move them without breaking another package, so they were left as they were"
         out.append(f"{place}: {names}\n      {why}")
     return out
 

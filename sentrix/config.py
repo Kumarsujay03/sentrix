@@ -189,6 +189,31 @@ def init(trusted_owner: str | None = None) -> str:
     return f"added {', '.join(s[1] for s in missing)}"
 
 
+def set_value(name: str, value) -> None:
+    """Change one setting in the file (used by the Sentrix app). A value equal
+    to the default is written commented out, like the rest of the file."""
+    if name not in DEFAULTS:
+        raise KeyError(name)
+    if not FILE.exists():
+        init()
+    lines = FILE.read_text().splitlines()
+    new = f"# {name} = {_dump(DEFAULTS[name])}" if value == DEFAULTS[name] else f"{name} = {_dump(value)}"
+    done = False
+    for i, line in enumerate(lines):
+        m = LINE_RE.match(line)
+        if not m or m.group(2) != name:
+            continue
+        if not done:
+            lines[i], done = new, True
+        elif not m.group(1):  # a second active line would win: comment it out
+            lines[i] = "# " + line
+    if not done:
+        lines.append(new)
+    tmp = FILE.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n")
+    tmp.replace(FILE)
+
+
 def problems() -> list[str]:
     """Settings with the wrong kind of value (they fall back to the default)."""
     out = []

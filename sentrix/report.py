@@ -30,9 +30,9 @@ STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "
 REPORTS = STATE / "reports"
 # reports from before 2.0 (plain text, one folder per kind)
 LEGACY = {"boot": STATE / "boot", "sweep": STATE / "sweep"}
-KEEP = {"boot": 60, "sweep": 30, "clone": 100, "install": 100, "scan": 100}
+KEEP = {"boot": 60, "sweep": 30, "clone": 100, "install": 100, "scan": 100, "fix": 50}
 KIND_TITLE = {"boot": "Login audit", "sweep": "Weekly sweep", "clone": "Clone check",
-              "install": "Install check", "scan": "Scan"}
+              "install": "Install check", "scan": "Scan", "fix": "Fix"}
 SEVERITIES = ("high", "warn", "note", "ok", "info")
 
 # ui.py colour codes -> severity, most severe first
@@ -149,7 +149,8 @@ def load(path: Path) -> dict:
     t = _stamp_time(path.stem) or path.stat().st_mtime
     return {"version": 0, "kind": kind, "time": t, "title": title or KIND_TITLE[kind], "head": head,
             "verdict": "alert" if alerts else "review" if notes else "clear",
-            "summary": alerts[0] if alerts else (verdict_items[-1]["text"] if verdict_items else ""),
+            "summary": alerts[0] if alerts else notes[0] if notes else
+                       next((i["text"] for i in verdict_items if i["sev"] == "ok"), verdict_items[0]["text"] if verdict_items else ""),
             "alerts": alerts, "notes": notes, "sections": sections, "text": text}
 
 

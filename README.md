@@ -28,6 +28,7 @@ Free and open source under the [MIT license](LICENSE).
 | **2. Install check** | every `npm/yarn/pnpm/bun install`, `pip install` | checks every package the install pulls in, **before** any of them runs, and again after |
 | **3. Weekly sweep** | weekly, by itself | checks everything already on the laptop against fresh threat data, a bit like [MVT](https://github.com/mvt-project/mvt) does for phones |
 | **Login audit** | each login | tells you when the laptop was switched on, who logged in and how, failed attempts, and what changed |
+| **Sentrix app** | when you open it | your protection status, Quick and Full scans, every check in plain words, settings |
 | **Auto-update** | daily, by itself | threat feeds, and new sentrix releases |
 
 ## 1. Every `git clone` is checked
@@ -78,7 +79,7 @@ the package check. `cargo install` and `make install` get the repo check. To ski
 <img src="docs/sweep.svg" alt="sentrix weekly sweep" width="100%">
 
 `sentrix sweep` runs weekly by itself (a missed run happens at the next login) and
-sends a notification that opens the [report window](#reports-in-a-window):
+sends a notification that opens the report in the [Sentrix app](#the-sentrix-app):
 
 - **System updates**: packages with security fixes waiting, marked **ACTIVELY EXPLOITED** when the CVE is on CISA's [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) list
 - **Installed packages**: every pip (venvs, `~/.local`), npm (project `node_modules`, global) and cargo package checked in OSV for malware and serious bugs
@@ -88,12 +89,36 @@ sends a notification that opens the [report window](#reports-in-a-window):
 - **System files** changed since their package installed them (`dpkg --verify`), and kernel modules that no package installed
 - **YARA and ClamAV** on Downloads, temp folders and start-up folders, when installed (see below)
 
-**Fixing what the sweep finds.** `sentrix fix` lists every installed package with a
-known security bug, what the bug is and which version fixes it, grouped by project.
-After you say yes, it runs one update per project (`npm audit fix`, or `pip install -U`
-in that venv), puts each update through the install check, and re-checks. Updates
-that need a new major version are listed for you to do by hand, since they can break
-a project. `sentrix fix --list` only shows them.
+**Full scan.** `sentrix sweep --deep` (or **Full scan** in the app) checks everything:
+ClamAV on every file on every mounted drive, USB drives included; YARA on your home
+and system folders; and every program running in memory with the libraries it
+loaded, pointing out programs whose file was deleted or that run with no file at all.
+Files that an Ubuntu package checksum vouches for are left to `dpkg --verify`, and
+after the first full scan only files new or changed since then are read again (with
+a complete rescan every 30 days). It runs at low CPU and disk priority, so you can
+keep working. Add `--admin` (or tick the box in the app) and it asks for your
+fingerprint or password through polkit, so files and processes only root can read
+are checked too.
+
+**Fixing what the sweep finds.** `sentrix fix` (or **Fix now** in the app) lists every
+installed package with a known security bug, what the bug is and which version fixes
+it, grouped by project. After you say yes, it heals each project on its own:
+
+1. backs the project up (`~/.local/state/sentrix/fix-backups`);
+2. updates it with `npm audit fix`, or `pip install -U` in that venv, through the
+   install check;
+3. when a parent package pins the buggy version, forces the fixed one with npm
+   overrides (all at once, then one by one if that breaks something);
+4. runs the project's own build and test scripts, and undoes any change that
+   breaks them. Python environments are checked with `pip check` and rolled back on
+   conflicts.
+
+Projects without a `package-lock.json` (bun, yarn, pnpm) get one, so npm can fix
+them. Updates to a new major version are left out unless you ask for them with
+`sentrix fix --force` ("Also allow major versions" in the app), which raises direct
+dependencies one at a time, with the same build and test check. `sentrix fix --undo`
+(**Undo this fix** in the app) puts back everything the last fix changed, and
+`sentrix fix --list` only shows what would be fixed.
 
 ## Login audit
 
@@ -111,34 +136,60 @@ extensions and packages.
 Linux only sees its own boots. A firmware (BIOS/UEFI) password and disk encryption
 cover someone booting another system.
 
-## Reports in a window
+## The Sentrix app
 
-<img src="docs/report-window.png" alt="the Sentrix report window" width="100%">
+<img src="docs/app-overview.png" alt="the Sentrix app: Overview" width="100%">
 
-Each check saves its report in `~/.local/state/sentrix/reports/`. Click the
-notification, or its **Open report** button, and the report opens in a small window
-with a section for each part of the check: power on and off, logins by method, failed
-attempts, face unlock by someone else or with a photo, wake-ups, USB storage, sudo
-commands and changes since the last check; for clone and install checks, the verdict
-and each finding. Red means check this, amber means worth a look. One click on
-**CLOSE** (or Esc) closes it.
+`sentrix app`, or **Sentrix** in the app grid, opens the app. It has four pages:
 
-Nothing waits in the background for the click: GNOME starts the window when you click
-(D-Bus activation), and it quits when you close it.
+- **Overview**: whether your laptop looks safe and why, with **Quick scan**, **Full
+  scan** and **Scan a folder** buttons; security bugs in installed packages with
+  **Fix now**; how old the threat data is (**Update now**); the last scan; which
+  checks are switched on and when the next weekly scan runs; and recent activity.
+- **Scan**: pick a quick scan (about a minute), a full scan (everything, see
+  [Full scan](#3-weekly-sweep-of-whats-already-installed)) or a folder. While it runs, a
+  radar turns, each step ticks off with its result, and a live list shows what's
+  being checked right now. **Cancel** stops it.
+- **Activity**: every clone, install, login check, scan and fix in plain words,
+  grouped by day, each marked **Safe**, **Unsafe**, **All clear** and so on. Filter
+  by kind; click one to open its report.
+- **Settings**: every setting from `sentrix.conf`, each with a switch, a list or a
+  box; **Check for updates**, **Run login check now** and **Uninstall**.
+
+<img src="docs/app-scan.png" alt="a full scan running in the Sentrix app" width="100%">
+
+<img src="docs/app-activity.png" alt="the Activity page of the Sentrix app" width="100%">
+
+Each check saves its report in `~/.local/state/sentrix/reports/`. A report leads with
+the answer (what was checked, the verdict and what needs your attention) and folds
+the details away underneath, one part of the check per row: for the login check,
+power on and off, logins by method, failed attempts, face unlock by someone else or
+with a photo, wake-ups, USB storage, sudo commands and changes since the last check;
+for clone and install checks, each finding with the file and line. Red means check
+this, amber means worth a look. **Copy as text** copies the whole report.
+
+<img src="docs/app-report.png" alt="a clone report in the Sentrix app: a fake job-interview repo marked Unsafe" width="100%">
+
+Click a notification, or its **Open report** button, and the app opens on that
+report. Nothing waits in the background for the click: GNOME starts the app when you
+click (D-Bus activation), and it quits when you close it. A scan you started stops
+with it.
 
 ```bash
-sentrix report           # the newest report in the window
+sentrix app              # open the app
+sentrix report           # the newest report in the app
 sentrix reports          # every saved report, newest first, with its result
 sentrix report 3         # number 3 from that list (--text prints it instead)
 ```
 
-The window needs GTK 4 for Python (`python3-gi` and `gir1.2-gtk-4.0`, installed with
-GNOME). Without it, reports open as text.
+The app needs GTK 4 for Python (`python3-gi` and `gir1.2-gtk-4.0`, installed with
+GNOME). Without it, reports open as text and everything else works from the
+terminal.
 
 ## YARA and ClamAV: do you need them?
 
-Both are optional. sentrix works without them; with them, the weekly sweep and
-`sentrix scan` also match known malware *files*.
+Both are optional. sentrix works without them; with them, the weekly sweep, full
+scans and `sentrix scan` also match known malware *files*.
 
 - **[ClamAV](https://www.clamav.net)** is an open-source antivirus engine. It
   compares files with about 3.6 million signatures of known viruses, trojans and
@@ -183,8 +234,8 @@ sh get-sentrix.sh
 
 **Needs:** Python 3.10+, git, curl or wget. Every check runs on any distribution;
 the system-update and `dpkg --verify` checks need a Debian-based one, and the
-timers need a systemd user session (standard on desktop Linux). For the report
-window: GTK 4 for Python (`sudo apt install python3-gi gir1.2-gtk-4.0`, already there
+timers need a systemd user session (standard on desktop Linux). For the app:
+GTK 4 for Python (`sudo apt install python3-gi gir1.2-gtk-4.0`, already there
 on GNOME). Optional extra malware signatures: [YARA and ClamAV](#yara-and-clamav-do-you-need-them).
 
 **Other ways:**
@@ -224,12 +275,14 @@ the settings. `sentrix update --check` only checks.
 ## Commands
 
 ```text
+sentrix app                                        open the Sentrix app
 sentrix scan [folder | URL | owner/repo] [--all]   check code for malware
 sentrix sweep [--last] [--only packages,network]   check what's installed
+sentrix sweep --deep [--admin]                     full scan: every file, every program in memory
 sentrix boot [--last] [--days N]                   what happened to the laptop
-sentrix report [number] [--text]                   open a report in the window
+sentrix report [number] [--text]                   open a report in the app
 sentrix reports [number] [--boot | --sweep | --clone | --install]   saved reports
-sentrix fix [--list]                               update packages with known security bugs
+sentrix fix [--list] [--force] [--undo]            fix packages with known security bugs
 sentrix update [--check]                           feeds and new releases
 sentrix uninstall
 ```
@@ -237,7 +290,7 @@ sentrix uninstall
 ## Settings
 
 All settings are in `~/.config/sentrix/sentrix.conf`, each with an explanation
-above it. Lines starting with `#` are at their default; remove the `#` and edit the
+above it, and on the app's **Settings** page. Lines starting with `#` are at their default; remove the `#` and edit the
 value to change one. Changes apply the next time sentrix runs.
 
 ```bash
