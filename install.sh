@@ -201,6 +201,7 @@ fi
 # so only offer to install when neither can load GTK 4.
 gtk_ok() { "$1" -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk; gi.require_foreign("cairo")' >/dev/null 2>&1; }
 if ! gtk_ok python3 && ! { [ -x /usr/bin/python3 ] && gtk_ok /usr/bin/python3; }; then
+    # shellcheck disable=SC1091  # a system file, not part of the repo
     osid="$( (. /etc/os-release 2>/dev/null; echo " ${ID:-} ${ID_LIKE:-} ") )"
     case "$osid" in
         *" debian "*|*" ubuntu "*) gtkcmd="sudo apt-get install -y python3-gi python3-gi-cairo gir1.2-gtk-4.0" ;;
@@ -219,7 +220,7 @@ if ! gtk_ok python3 && ! { [ -x /usr/bin/python3 ] && gtk_ok /usr/bin/python3; }
         case "$answer" in
             n*|N*) echo "   skipped. Later: $gtkcmd   (the terminal commands work without it)" ;;
             *)
-                # shellcheck disable=SC2086  # the command and its arguments, split on purpose
+                # shellcheck disable=SC2086,SC2024  # split into arguments on purpose; the terminal is input for sudo itself
                 if ! $gtkcmd < /dev/tty && [ "${gtkcmd#sudo apt-get}" != "$gtkcmd" ]; then
                     sudo apt-get update < /dev/tty && $gtkcmd < /dev/tty  # stale package lists
                 fi
