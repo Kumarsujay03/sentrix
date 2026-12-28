@@ -328,6 +328,70 @@ def scrolled(child: Gtk.Widget) -> Gtk.ScrolledWindow:
     return sw
 
 
+# Drawing the shield and the radar needs GTK's cairo bridge for Python
+# (python3-gi-cairo on Debian/Ubuntu). Without it every draw raises
+# "Couldn't find foreign struct converter for 'cairo.Context'", so plain
+# icons and a spinner stand in.
+try:
+    gi.require_foreign("cairo")
+    CAIRO = True
+except (ImportError, ValueError, AttributeError):
+    CAIRO = False
+
+
+class IconShield(Gtk.Image):
+    """The status shield as a themed icon (no cairo)."""
+    ICONS = {"ok": "security-high-symbolic", "warn": "dialog-warning-symbolic", "bad": "dialog-error-symbolic",
+             "idle": "security-medium-symbolic"}
+
+    def __init__(self, size: int = 76):
+        super().__init__()
+        self.set_pixel_size(int(size * 0.8))
+        self.set_size_request(size, size)
+        self.set_tone("idle")
+
+    def set_tone(self, tone: str) -> None:
+        self.set_from_icon_name(self.ICONS.get(tone, self.ICONS["idle"]))
+        for t in ("ok", "warn", "bad"):
+            self.remove_css_class(f"{t}-text")
+        if tone in ("ok", "warn", "bad"):
+            self.add_css_class(f"{tone}-text")
+
+
+class SpinnerRadar(Gtk.Box):
+    """The scan animation as a big spinner (no cairo); same calls as Radar."""
+
+    def __init__(self, size: int = 250):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.set_size_request(size, size)
+        self.set_valign(Gtk.Align.CENTER)
+        self.spin = Gtk.Spinner()
+        self.spin.set_size_request(size // 3, size // 3)
+        self.spin.set_halign(Gtk.Align.CENTER)
+        self.spin.set_vexpand(True)
+        self.icon = IconShield(size // 3)
+        self.icon.set_visible(False)
+        self.append(self.spin)
+        self.append(self.icon)
+        self.running, self.tone, self.frac = False, "ok", None
+
+    def start(self) -> None:
+        self.running, self.tone, self.frac = True, "ok", 0.0
+        self.icon.set_visible(False)
+        self.spin.set_visible(True)
+        self.spin.start()
+
+    def stop(self, tone: str) -> None:
+        self.running, self.tone, self.frac = False, tone, 1.0
+        self.spin.stop()
+        self.spin.set_visible(False)
+        self.icon.set_tone(tone)
+        self.icon.set_visible(True)
+
+    def blip(self) -> None:
+        pass
+
+
 class Shield(Gtk.DrawingArea):
     """The status shield on the Overview: a tick, a ! or a ?."""
 
@@ -566,6 +630,67 @@ STEP_LABELS = {"updates": "System updates", "packages": "Installed pip/npm/cargo
 ALL_STEPS = ["updates", "packages", "network", "processes", "memory", "startup", "integrity", "files"]
 
 
+def confirm(parent: Gtk.Window, message: str, detail: str, ok: str, on_yes) -> None:
+    """A Cancel / OK question. Gtk.AlertDialog is GTK 4.10+; older GTK 4
+    (Ubuntu 22.04 has 4.6, Debian 12 has 4.8) gets Gtk.MessageDialog."""
+    if hasattr(Gtk, "AlertDialog"):
+        dlg = Gtk.AlertDialog(message=message, detail=detail)
+        dlg.set_buttons(["Cancel", ok])
+        dlg.set_cancel_button(0)
+        dlg.set_default_button(0)
+
+        def done(d, res):
+            try:
+                if d.choose_finish(res) == 1:
+                    on_yes()
+            except GLib.Error:
+                pass
+        dlg.choose(parent, None, done)
+        return
+    dlg = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=Gtk.MessageType.QUESTION,
+                            buttons=Gtk.ButtonsType.NONE, text=message, secondary_text=detail)
+    dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dlg.add_button(ok, Gtk.ResponseType.ACCEPT)
+
+    def answered(d, response):
+        d.destroy()
+        if response == Gtk.ResponseType.ACCEPT:
+            on_yes()
+    dlg.connect("response", answered)
+    dlg.present()
+
+
+def choose_folder(parent: Gtk.Window, title: str, start: Path, on_path) -> None:
+    """Pick a folder. Gtk.FileDialog is GTK 4.10+; older GTK 4 gets FileChooserNative."""
+    if hasattr(Gtk, "FileDialog"):
+        dlg = Gtk.FileDialog(title=title)
+        dlg.set_initial_folder(Gio.File.new_for_path(str(start)))
+
+        def done(d, res):
+            try:
+                f = d.select_folder_finish(res)
+            except GLib.Error:
+                return
+            if f and f.get_path():
+                on_path(f.get_path())
+        dlg.select_folder(parent, None, done)
+        return
+    dlg = Gtk.FileChooserNative(title=title, transient_for=parent, action=Gtk.FileChooserAction.SELECT_FOLDER,
+                                accept_label="Scan", modal=True)
+    try:
+        dlg.set_current_folder(Gio.File.new_for_path(str(start)))
+    except (GLib.Error, TypeError):
+        pass
+
+    def answered(d, response):
+        if response == Gtk.ResponseType.ACCEPT and d.get_file() and d.get_file().get_path():
+            on_path(d.get_file().get_path())
+        parent._chooser = None
+    dlg.connect("response", answered)
+    parent._chooser = dlg  # keep it alive until answered
+    dlg.show()
+
+
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app: "App"):
         super().__init__(application=app, title="Sentrix")
@@ -630,7 +755,7 @@ class Window(Gtk.ApplicationWindow):
         body.append(self.stack)
         self.set_child(body)
 
-        self.radar = Radar()
+        self.radar = Radar() if CAIRO else SpinnerRadar()
         self.build_scan_page()
         keys = Gtk.EventControllerKey()
         keys.connect("key-pressed", self.on_key)
@@ -729,7 +854,7 @@ class Window(Gtk.ApplicationWindow):
         tone, headline, reasons = self.status()
 
         hero = box(False, 22, "hero", tone)
-        sh = Shield(82)
+        sh = Shield(82) if CAIRO else IconShield(82)
         sh.set_tone(tone)
         sh.set_valign(Gtk.Align.START)
         hero.append(sh)
@@ -941,7 +1066,7 @@ class Window(Gtk.ApplicationWindow):
         c.append(label("  ·  ".join(meta), "muted", wrap=True, select=True))
 
         banner = box(False, 16, "hero", tone)
-        sh = Shield(54)
+        sh = Shield(54) if CAIRO else IconShield(54)
         sh.set_tone(tone)
         banner.append(sh)
         col = box(True, 4)
@@ -1096,20 +1221,9 @@ class Window(Gtk.ApplicationWindow):
         if self.job:
             self.go("scan")
             return
-        dlg = Gtk.FileDialog(title="Choose a folder to scan")
-        dlg.set_initial_folder(Gio.File.new_for_path(str(Path.home() / "Downloads")
-                                                     if (Path.home() / "Downloads").is_dir() else str(Path.home())))
-
-        def done(d, res):
-            try:
-                f = d.select_folder_finish(res)
-            except GLib.Error:
-                return
-            if f and f.get_path():
-                p = f.get_path()
-                self.run_scan(f"Scanning {Path(p).name}", ["scan", p, "--yes"], ["Listing files", "Reading files"], "scan")
-
-        dlg.select_folder(self, None, done)
+        start = Path.home() / "Downloads" if (Path.home() / "Downloads").is_dir() else Path.home()
+        choose_folder(self, "Choose a folder to scan", start, lambda p: self.run_scan(
+            f"Scanning {Path(p).name}", ["scan", p, "--yes"], ["Listing files", "Reading files"], "scan"))
 
     def run_scan(self, title: str, args: list[str], steps: list[str], kind: str) -> None:
         self.job_kind = kind
@@ -1542,18 +1656,7 @@ class Window(Gtk.ApplicationWindow):
     def undo_fix(self) -> None:
         if self.job:
             return
-        dlg = Gtk.AlertDialog(message="Undo the last fix?",
-                              detail="Puts back each project's package.json and lockfiles from the backup taken before "
-                                     "the fix, and reinstalls its packages. The security bugs come back with them.")
-        dlg.set_buttons(["Cancel", "Undo"])
-        dlg.set_cancel_button(0)
-
-        def done(d, res):
-            try:
-                if d.choose_finish(res) != 1:
-                    return
-            except GLib.Error:
-                return
+        def done():
             self.scan_h.set_text("Undoing the last fix")
             self.scan_sub.set_text("Restoring backups and reinstalling…")
             self.radar.start()
@@ -1570,7 +1673,9 @@ class Window(Gtk.ApplicationWindow):
 
             self.job = Job(["fix", "--undo"], lambda e: None, on_exit, on_text)
 
-        dlg.choose(self, None, done)
+        confirm(self, "Undo the last fix?",
+                "Puts back each project's package.json and lockfiles from the backup taken before the fix, and "
+                "reinstalls its packages. The security bugs come back with them.", "Undo", done)
 
     # ------------------------------------------------------------ settings
     def build_settings(self) -> None:
@@ -1745,23 +1850,13 @@ class Window(Gtk.ApplicationWindow):
             self.boot_job = None
 
     def uninstall(self) -> None:
-        dlg = Gtk.AlertDialog(message="Uninstall Sentrix?",
-                              detail="This removes the command, the git clone hook, the npm/pip install checks, the timers "
-                                     "and this app. Reports and settings stay in your home folder.")
-        dlg.set_buttons(["Cancel", "Uninstall"])
-        dlg.set_cancel_button(0)
-        dlg.set_default_button(0)
+        def done():
+            subprocess.run(["bash", str(ROOT / "uninstall.sh")], capture_output=True, timeout=120)
+            self.close()
 
-        def done(d, res):
-            try:
-                choice = d.choose_finish(res)
-            except GLib.Error:
-                return
-            if choice == 1:
-                subprocess.run(["bash", str(ROOT / "uninstall.sh")], capture_output=True, timeout=120)
-                self.close()
-
-        dlg.choose(self, None, done)
+        confirm(self, "Uninstall Sentrix?",
+                "This removes the command, the git clone hook, the npm/pip install checks, the timers and this app. "
+                "Reports and settings stay in your home folder.", "Uninstall", done)
 
     # -------------------------------------------------------- threat data
     def start_update(self) -> None:
@@ -1834,7 +1929,13 @@ class App(Gtk.Application):
         if settings:
             settings.set_property("gtk-application-prefer-dark-theme", True)
         css = Gtk.CssProvider()
-        css.load_from_string(CSS) if hasattr(css, "load_from_string") else css.load_from_data(CSS.encode())
+        if hasattr(css, "load_from_string"):  # GTK 4.12+
+            css.load_from_string(CSS)
+        else:  # older GTK 4: the binding takes bytes, with or without a length
+            try:
+                css.load_from_data(CSS.encode())
+            except TypeError:
+                css.load_from_data(CSS.encode(), -1)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 

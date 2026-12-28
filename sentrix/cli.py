@@ -631,6 +631,8 @@ def cmd_report(a) -> int:
     if not path.exists():
         print(f"No report at {path}")
         return 1
+    if not a.text and report.has_display():
+        report.run_window_with_gtk(sys.argv[1:])
     if a.text or not report.can_show_window():
         if not a.text:
             print(ui.dim("(no desktop or GTK 4 here, so as text)"))
@@ -640,9 +642,114 @@ def cmd_report(a) -> int:
     return viewer.main(["sentrix-viewer", str(path)])
 
 
+def _app_check() -> int:
+    """`sentrix app --check`: why the app window might not open, and the fix."""
+    import platform
+    problems: list[str] = []
+    ok = lambda t: print(ui.green("  ok    ") + t)
+    bad = lambda t, fix: (print(ui.red("  FAIL  ") + t), problems.append(fix))
+    note = lambda t: print(ui.yellow("  note  ") + t)
+    osr = {}
+    try:
+        for line in Path("/etc/os-release").read_text().splitlines():
+            k, _, v = line.partition("=")
+            osr[k] = v.strip('"')
+    except OSError:
+        pass
+    like = (osr.get("ID", "") + " " + osr.get("ID_LIKE", "")).lower()
+    install = ("sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0" if any(x in like for x in ("debian", "ubuntu")) else
+               "sudo dnf install python3-gobject gtk4" if any(x in like for x in ("fedora", "rhel")) else
+               "sudo pacman -S python-gobject python-cairo gtk4" if "arch" in like else
+               "sudo zypper install python3-gobject python3-gobject-cairo typelib-1_0-Gtk-4_0" if "suse" in like else
+               "install PyGObject and GTK 4 from your distribution")
+    print(ui.h1("Sentrix app check") + ui.dim(f"  {osr.get('PRETTY_NAME', platform.system())}, {platform.machine()}"))
+    print(f"  Sentrix {__version__}, Python {platform.python_version()} ({sys.executable})")
+    env = {k: os.environ.get(k, "") for k in ("XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "WAYLAND_DISPLAY", "DISPLAY",
+                                               "DBUS_SESSION_BUS_ADDRESS")}
+    print(ui.dim("  " + "  ".join(f"{k}={v or '-'}" for k, v in env.items() if k != "DBUS_SESSION_BUS_ADDRESS")))
+    if env["WAYLAND_DISPLAY"] or env["DISPLAY"]:
+        ok("a desktop session to draw the window on")
+    else:
+        bad("no desktop session (WAYLAND_DISPLAY and DISPLAY are empty: over SSH, or a text console?)",
+            "run it from a terminal inside the desktop, not over SSH")
+    try:
+        import gi
+        ok(f"PyGObject {getattr(gi, '__version__', '?')}")
+        try:
+            gi.require_version("Gtk", "4.0")
+            from gi.repository import Gtk
+            v = (Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version())
+            ok(f"GTK {v[0]}.{v[1]}.{v[2]}")
+            if v[1] < 10:
+                note(f"GTK 4.{v[1]} is older than 4.10: the app uses older-style dialogs, which is fine")
+            try:
+                gi.require_foreign("cairo")
+                ok("cairo drawing (the shield and the scan radar)")
+            except (ImportError, ValueError, AttributeError):
+                cairo_pkg = ("python3-gi-cairo" if any(x in like for x in ("debian", "ubuntu")) else
+                             "python-cairo" if "arch" in like else "python3-gobject-cairo" if "suse" in like
+                             else "the PyGObject cairo package")
+                note(f"no cairo drawing for Python: the app shows plain icons instead of the shield and radar. "
+                     f"For the full look: sudo apt install {cairo_pkg}" if "debian" in like or "ubuntu" in like else
+                     f"no cairo drawing for Python: the app shows plain icons instead of the shield and radar "
+                     f"(install {cairo_pkg} for the full look)")
+            if env["WAYLAND_DISPLAY"] or env["DISPLAY"]:
+                if Gtk.init_check() if hasattr(Gtk, "init_check") else True:
+                    from gi.repository import Gdk
+                    ok("GTK can open the display") if Gdk.Display.get_default() else bad(
+                        "GTK can't open the display", "check DISPLAY / WAYLAND_DISPLAY, or log out and back in")
+                else:
+                    bad("GTK can't open the display", "check DISPLAY / WAYLAND_DISPLAY, or log out and back in")
+        except (ValueError, ImportError) as e:
+            other = report.gtk_python()
+            if other:
+                note(f"this Python ({sys.executable}) can't load GTK 4, but {other} can: the app starts with that one "
+                     "automatically")
+            else:
+                bad(f"GTK 4 for Python is missing ({e})", install)
+    except ImportError:
+        other = report.gtk_python()
+        if other:
+            note(f"this Python ({sys.executable}) has no PyGObject, but {other} does: the app starts with that one "
+                 "automatically (a conda/pyenv/brew python3 comes first on your PATH)")
+        else:
+            bad(f"PyGObject (python3-gi) is missing for {sys.executable}", install)
+    data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+    desk = data / "applications" / f"{report.APP_ID}.desktop"
+    svc = data / "dbus-1" / "services" / f"{report.APP_ID}.service"
+    for f, what in ((desk, "app-grid entry"), (svc, "D-Bus service (lets a click on the icon or a notification start it)")):
+        if f.exists():
+            ok(f"{what}: {str(f).replace(str(Path.home()), '~')}")
+        else:
+            bad(f"{what} is missing", "run the installer again: ~/.local/share/sentrix/app/current/install.sh")
+    exe = Path.home() / ".local/bin/sentrix"
+    ok("~/.local/bin/sentrix") if exe.exists() else bad("~/.local/bin/sentrix is missing", "run the installer again")
+    if shutil.which("gdbus") and env["DBUS_SESSION_BUS_ADDRESS"]:
+        r = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path",
+                            "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.ListActivatableNames"],
+                           capture_output=True, text=True, timeout=10)
+        if report.APP_ID in r.stdout:
+            ok("the session bus knows how to start the app")
+        else:
+            bad("the session bus doesn't know the app yet (installed during this login)",
+                "log out and back in once, or start it from a terminal with: sentrix app")
+    print()
+    if problems:
+        print(ui.red("To fix:"))
+        for pr in dict.fromkeys(problems):
+            print("  " + pr)
+        print(ui.dim("\nThen run: sentrix app   (errors show in the terminal)"))
+        return 1
+    print(ui.green("Everything the app needs is here.") + ui.dim("  If it still doesn't open, run `sentrix app` in a "
+                                                                 "terminal: any error is printed there."))
+    return 0
+
+
 def _open_app() -> int:
+    if report.has_display():
+        report.run_window_with_gtk(sys.argv[1:])  # restarts with the system Python if needed
     if not report.can_show_window():
-        print("The Sentrix app needs a desktop and GTK 4 for Python (sudo apt install python3-gi gir1.2-gtk-4.0).")
+        print("The Sentrix app can't open: " + report.why_no_window())
         return 1
     from . import viewer
     return viewer.main(["sentrix-app", "--home"])
@@ -794,6 +901,7 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["viewer"]:
         # started by D-Bus activation as `sentrix viewer --gapplication-service`;
         # GLib reads these options, not argparse
+        report.run_window_with_gtk(argv)
         from . import viewer
         return viewer.main(["sentrix-viewer", *argv[1:]])
     p = argparse.ArgumentParser(prog="sentrix", description=__doc__)
@@ -850,7 +958,8 @@ def main(argv: list[str] | None = None) -> int:
     ro.set_defaults(fn=cmd_report)
 
     ap = sub.add_parser("app", help="open the Sentrix app: status, scans, activity and reports")
-    ap.set_defaults(fn=lambda a: _open_app())
+    ap.add_argument("--check", action="store_true", help="check why the app window doesn't open, and how to fix it")
+    ap.set_defaults(fn=lambda a: _app_check() if a.check else _open_app())
 
     vw = sub.add_parser("viewer", help=argparse.SUPPRESS)
     vw.add_argument("args", nargs=argparse.REMAINDER)

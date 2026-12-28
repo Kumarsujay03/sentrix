@@ -225,9 +225,15 @@ def notify(title: str, body: str, path: Path | None, urgent: bool = False, tag: 
         return False
 
 
-def can_show_window() -> bool:
-    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
-        return False
+GTK_TEST = "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk"
+SYSTEM_PYTHONS = ("/usr/bin/python3", "/bin/python3", "/usr/local/bin/python3")
+
+
+def has_display() -> bool:
+    return bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+
+
+def gtk_here() -> bool:
     try:
         import gi
         gi.require_version("Gtk", "4.0")
@@ -235,3 +241,49 @@ def can_show_window() -> bool:
         return True
     except (ImportError, ValueError):
         return False
+
+
+def gtk_python() -> str | None:
+    """A Python that can load GTK 4: this one, or else the system Python.
+    `apt install python3-gi` adds GTK only to /usr/bin/python3, so when a
+    conda/pyenv/brew python3 comes first on PATH, this one can't see it."""
+    import sys
+    if gtk_here():
+        return sys.executable
+    # compared by path, not by the file it links to: a venv's python3 links to the
+    # system binary yet can't see the system's packages
+    for cand in SYSTEM_PYTHONS:
+        if os.path.exists(cand) and cand != sys.executable:
+            try:
+                if subprocess.run([cand, "-c", GTK_TEST], capture_output=True, timeout=30).returncode == 0:
+                    return cand
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+    return None
+
+
+def run_window_with_gtk(argv: list[str]) -> None:
+    """If this Python can't load GTK but the system one can, restart the same
+    sentrix command with it (returns only when there's nothing better)."""
+    import sys
+    if gtk_here():
+        return
+    py = gtk_python()
+    if py and py != sys.executable:
+        bin_ = Path(__file__).resolve().parent.parent / "bin" / "sentrix"
+        os.execv(py, [py, str(bin_), *argv])
+
+
+def can_show_window() -> bool:
+    return has_display() and gtk_here()
+
+
+def why_no_window() -> str:
+    """What stops the window, in plain words, with the fix."""
+    import sys
+    if not has_display():
+        return ("there's no desktop session here (WAYLAND_DISPLAY and DISPLAY are empty, e.g. over SSH). "
+                "Run it from a terminal inside the desktop.")
+    return (f"the Python running Sentrix ({sys.executable}) can't load GTK 4, and no system Python with GTK 4 was "
+            "found. Install it: sudo apt install python3-gi gir1.2-gtk-4.0 (Fedora: sudo dnf install python3-gobject "
+            "gtk4, Arch: sudo pacman -S python-gobject gtk4). Then check with: sentrix app --check")

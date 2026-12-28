@@ -196,8 +196,43 @@ if [ "$bus_changed" = 1 ] && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -
     gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
         --method org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || true
 fi
-if ! python3 -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk' 2>/dev/null; then
-    say "   needs GTK 4 for Python: sudo apt install python3-gi gir1.2-gtk-4.0 (until then reports open as text)"
+# The window needs GTK 4 for Python. The default python3 may be a conda/pyenv/brew
+# one without it while the system Python has it; the app then uses the system one,
+# so only offer to install when neither can load GTK 4.
+gtk_ok() { "$1" -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk; gi.require_foreign("cairo")' >/dev/null 2>&1; }
+if ! gtk_ok python3 && ! { [ -x /usr/bin/python3 ] && gtk_ok /usr/bin/python3; }; then
+    osid="$( (. /etc/os-release 2>/dev/null; echo " ${ID:-} ${ID_LIKE:-} ") )"
+    case "$osid" in
+        *" debian "*|*" ubuntu "*) gtkcmd="sudo apt-get install -y python3-gi python3-gi-cairo gir1.2-gtk-4.0" ;;
+        *" fedora "*|*" rhel "*|*" centos "*) gtkcmd="sudo dnf install -y python3-gobject gtk4" ;;
+        *" arch "*) gtkcmd="sudo pacman -S --needed --noconfirm python-gobject python-cairo gtk4" ;;
+        *suse*) gtkcmd="sudo zypper --non-interactive install python3-gobject python3-gobject-cairo typelib-1_0-Gtk-4_0" ;;
+        *) gtkcmd="" ;;
+    esac
+    # ask on the terminal itself (works with curl | sh too); never in the silent
+    # daily update, and never without a terminal to ask on
+    if [ "$mode" != "--update" ] && [ -n "$gtkcmd" ] && { : < /dev/tty; } 2>/dev/null; then
+        printf '   The Sentrix app window needs GTK 4 for Python (and its cairo part for the shield and scan\n' > /dev/tty
+        printf '   animation), which is not fully installed.\n' > /dev/tty
+        printf '   Install it now? It runs: %s (asks for your password) [Y/n] ' "$gtkcmd" > /dev/tty
+        read -r answer < /dev/tty || answer=n
+        case "$answer" in
+            n*|N*) echo "   skipped. Later: $gtkcmd   (the terminal commands work without it)" ;;
+            *)
+                # shellcheck disable=SC2086  # the command and its arguments, split on purpose
+                if ! $gtkcmd < /dev/tty && [ "${gtkcmd#sudo apt-get}" != "$gtkcmd" ]; then
+                    sudo apt-get update < /dev/tty && $gtkcmd < /dev/tty  # stale package lists
+                fi
+                if gtk_ok python3 || gtk_ok /usr/bin/python3; then
+                    echo "   GTK 4 for Python installed: the app is ready (sentrix app)"
+                else
+                    echo "   GTK 4 still isn't loadable; check with: sentrix app --check"
+                fi
+                ;;
+        esac
+    else
+        say "   needs GTK 4 for Python${gtkcmd:+: $gtkcmd} (until then reports open as text)"
+    fi
 fi
 
 if user_systemd; then
